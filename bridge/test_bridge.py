@@ -441,6 +441,14 @@ class OrcaAgentExtractionTest(unittest.TestCase):
         out = json.dumps({"request": {"id": "req_789"}})
         self.assertEqual("req_789", bridge.extract_request_id(out))
 
+    def test_extract_request_id_ignores_rpc_envelope_id(self):
+        out = json.dumps({
+            "id": "rpc-envelope-uuid",
+            "ok": True,
+            "result": {"requestId": "real-send-request-id", "status": "accepted"},
+        })
+        self.assertEqual("real-send-request-id", bridge.extract_request_id(out))
+
     def test_extract_request_id_missing_raises(self):
         with self.assertRaises(RuntimeError):
             bridge.extract_request_id(json.dumps({"ok": True}))

@@ -173,15 +173,26 @@ def extract_request_id(send_output):
     data = json.loads(send_output)
     candidates = []
     if isinstance(data, dict):
+        # Prefer nested payload objects over the top-level JSON-RPC envelope
+        # (whose `id` field is the RPC call id, not the agent send requestId).
+        for key in ("result", "request", "data"):
+            nested = data.get(key)
+            if isinstance(nested, dict):
+                candidates.append(nested)
+                for subkey in ("request", "receipt", "data"):
+                    sub = nested.get(subkey)
+                    if isinstance(sub, dict):
+                        candidates.append(sub)
         candidates.append(data)
-        for key in ("request", "data", "result"):
-            if isinstance(data.get(key), dict):
-                candidates.append(data[key])
-    for candidate in candidates:
-        for key in ("requestId", "request_id", "id"):
+    for key in ("requestId", "request_id"):
+        for candidate in candidates:
             value = candidate.get(key)
             if value:
                 return str(value)
+    for candidate in candidates:
+        value = candidate.get("id")
+        if value:
+            return str(value)
     raise RuntimeError("could not find requestId in orca agent send output")
 
 
