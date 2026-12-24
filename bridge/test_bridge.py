@@ -456,6 +456,25 @@ class OrcaAgentExtractionTest(unittest.TestCase):
             "Hello!", bridge.extract_latest_assistant_reply(json.dumps(data))
         )
 
+    def test_extract_orca_cli_result_entries_format(self):
+        data = {
+            "id": "req-1",
+            "ok": True,
+            "result": {
+                "orcaSessionId": "sess-1",
+                "kind": "chat",
+                "entries": [
+                    {"kind": "message", "role": "user", "text": "Status?"},
+                    {"kind": "tool", "name": "execute", "state": "completed"},
+                    {"kind": "message", "role": "assistant", "text": "Semua aman!"},
+                    {"kind": "tool", "name": "write_file", "state": "completed"},
+                ],
+            },
+        }
+        self.assertEqual(
+            "Semua aman!", bridge.extract_latest_assistant_reply(json.dumps(data))
+        )
+
     def test_extract_prefers_newest_assistant_message(self):
         data = {
             "messages": [

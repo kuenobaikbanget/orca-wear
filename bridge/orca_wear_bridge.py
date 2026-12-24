@@ -196,7 +196,7 @@ def extract_latest_assistant_reply(read_output):
     if isinstance(data, list):
         messages = data
     elif isinstance(data, dict):
-        for key in ("messages", "history", "thread", "turns"):
+        for key in ("entries", "messages", "history", "thread", "turns"):
             if isinstance(data.get(key), list):
                 messages = data[key]
                 break
@@ -207,6 +207,9 @@ def extract_latest_assistant_reply(read_output):
 
     for message in reversed(messages):
         if not isinstance(message, dict):
+            continue
+        kind = message.get("kind")
+        if kind is not None and str(kind).lower() != "message":
             continue
         role = str(message.get("role") or "").lower()
         if role != "assistant":
