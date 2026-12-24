@@ -12,6 +12,7 @@ app/build/
 local.properties
 bots.local.json
 app/src/main/assets/bots.local.json
+bridge/bridge.config.json
 
 # IDE
 .idea/
