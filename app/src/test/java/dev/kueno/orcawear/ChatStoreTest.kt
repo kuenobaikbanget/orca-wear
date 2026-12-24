@@ -270,6 +270,64 @@ class ChatStoreTest {
     }
 
     @Test
+    fun `persists chat message image url and attachment name across reloads`() {
+        val (file, store) = newStore()
+
+        store.appendMessage(
+            ChatMessage(
+                id = "ntfy_img1",
+                botId = "cola",
+                sender = MessageSender.BOT,
+                text = "",
+                timestampMs = 3_000L,
+                externalId = "img1",
+                imageUrl = "https://ntfy.sh/file/photo.png",
+                attachmentName = "photo.png"
+            )
+        )
+        store.appendMessage(
+            ChatMessage(
+                id = "ntfy_file1",
+                botId = "cola",
+                sender = MessageSender.BOT,
+                text = "📎 report.pdf",
+                timestampMs = 4_000L,
+                externalId = "file1",
+                attachmentName = "report.pdf"
+            )
+        )
+
+        val reloaded = ChatStore(file)
+        val messages = reloaded.getMessages("cola")
+        assertEquals(2, messages.size)
+
+        val imageMessage = messages[0]
+        assertEquals("https://ntfy.sh/file/photo.png", imageMessage.imageUrl)
+        assertEquals("photo.png", imageMessage.attachmentName)
+        assertEquals("", imageMessage.text)
+
+        val fileMessage = messages[1]
+        assertNull(fileMessage.imageUrl)
+        assertEquals("report.pdf", fileMessage.attachmentName)
+        assertEquals("📎 report.pdf", fileMessage.text)
+    }
+
+    @Test
+    fun `loads legacy chat message json without attachment fields using null defaults`() {
+        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
+        file.writeText(
+            """{"messagesByBot":{"cola":[{"id":"m1","botId":"cola","sender":"BOT","text":"Halo lama","timestampMs":1000,"status":"SENT","via":null,"externalId":"evt1","errorReason":null}]},"seenExternalIds":["evt1"],"settings":{}}"""
+        )
+
+        val store = ChatStore(file)
+        val message = store.getMessages("cola").single()
+        assertEquals("Halo lama", message.text)
+        assertEquals("evt1", message.externalId)
+        assertNull(message.imageUrl)
+        assertNull(message.attachmentName)
+    }
+
+    @Test
     fun `loads legacy store json without new fields using backwards-compatible defaults`() {
         val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
         file.writeText(

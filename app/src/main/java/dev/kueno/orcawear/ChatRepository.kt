@@ -388,14 +388,32 @@ class ChatRepository(private val application: Application) {
             activeBotId = current.activeBotId
         )
         val timestampMs = if (event.time > 0L) event.time * 1000L else System.currentTimeMillis()
+        val attachment = event.attachment
+        val imageUrl = if (NtfyStreamParser.isImageAttachment(attachment)) {
+            attachment?.url?.trim()?.ifBlank { null }
+        } else {
+            null
+        }
+        val attachmentName = attachment?.name?.trim()?.ifBlank { null }
+        val rawText = event.message.orEmpty().trim()
+        // Image-only messages keep an empty text (the bubble renders the image);
+        // other file attachments get a friendly paper-clip fallback label.
+        val text = when {
+            rawText.isNotEmpty() -> rawText
+            imageUrl != null -> ""
+            attachment != null -> "📎 ${attachmentName ?: "Lampiran"}"
+            else -> ""
+        }
         val incomingMessage = ChatMessage(
             id = "ntfy_${event.id}",
             botId = targetBotId,
             sender = MessageSender.BOT,
-            text = event.message.orEmpty().trim(),
+            text = text,
             timestampMs = timestampMs,
             status = SendStatus.SENT,
-            externalId = event.id
+            externalId = event.id,
+            imageUrl = imageUrl,
+            attachmentName = attachmentName
         )
 
         val visibleInForeground = current.isAppInForeground && targetBotId == current.activeBotId
@@ -413,7 +431,7 @@ class ChatRepository(private val application: Application) {
         if (!current.isAppInForeground) {
             val bot = current.config.bots.firstOrNull { it.id == targetBotId }
             if (bot != null) {
-                NotificationHelper.postReplyNotification(application, bot, incomingMessage.text)
+                NotificationHelper.postReplyNotification(application, bot, incomingMessage)
             }
         }
         if (visibleInForeground) {

@@ -1,6 +1,7 @@
 package dev.kueno.orcawear.network
 
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.NtfyAttachment
 import dev.kueno.orcawear.model.NtfyEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +29,8 @@ object NtfyStreamParser {
         isLenient = true
     }
 
+    private val IMAGE_EXTENSIONS = listOf(".png", ".jpg", ".jpeg", ".webp", ".gif")
+
     fun buildStreamUrl(ntfyBaseUrl: String, ntfyTopic: String, since: String = "24h"): String {
         val base = ntfyBaseUrl.trim().trimEnd('/').ifBlank { "https://ntfy.sh" }
         val topic = ntfyTopic.trim().trimStart('/').trimEnd('/')
@@ -46,10 +49,34 @@ object NtfyStreamParser {
         if (!event.event.equals("message", ignoreCase = true)) {
             return null
         }
-        if (event.id.isBlank() || event.message.isNullOrBlank()) {
+        if (event.id.isBlank()) {
+            return null
+        }
+        // Image-only ntfy messages carry no text — accept the event when either
+        // the message or the attachment URL is present so they are not dropped.
+        val hasMessage = !event.message.isNullOrBlank()
+        val hasAttachmentUrl = !event.attachment?.url.isNullOrBlank()
+        if (!hasMessage && !hasAttachmentUrl) {
             return null
         }
         return event
+    }
+
+    /**
+     * Whether [attachment] should be rendered as an image: either its MIME type
+     * starts with `image/` or its name/URL ends in a common image extension
+     * (query strings and fragments on the URL are ignored for the check).
+     */
+    fun isImageAttachment(attachment: NtfyAttachment?): Boolean {
+        if (attachment == null) return false
+        if (attachment.type.startsWith("image/", ignoreCase = true)) return true
+        val name = attachment.name.trim().lowercase()
+        val urlPath = attachment.url.trim().lowercase()
+            .substringBefore('?')
+            .substringBefore('#')
+        return IMAGE_EXTENSIONS.any { ext ->
+            name.endsWith(ext) || urlPath.endsWith(ext)
+        }
     }
 
     fun resolveTargetBotId(

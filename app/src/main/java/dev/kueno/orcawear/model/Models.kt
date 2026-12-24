@@ -61,7 +61,9 @@ data class ChatMessage(
     val status: SendStatus = SendStatus.SENT,
     val via: String? = null,
     val externalId: String? = null,
-    val errorReason: String? = null
+    val errorReason: String? = null,
+    val imageUrl: String? = null,
+    val attachmentName: String? = null
 )
 
 @Immutable
@@ -90,6 +92,15 @@ data class WebhookPayload(
     val text: String
 )
 
+@Immutable
+@Serializable
+data class NtfyAttachment(
+    val name: String = "",
+    val type: String = "",
+    val url: String = "",
+    val size: Long = 0L
+)
+
 @Serializable
 data class NtfyEvent(
     val id: String = "",
@@ -98,5 +109,6 @@ data class NtfyEvent(
     val topic: String = "",
     val title: String? = null,
     val message: String? = null,
-    val tags: List<String> = emptyList()
+    val tags: List<String> = emptyList(),
+    val attachment: NtfyAttachment? = null
 )
