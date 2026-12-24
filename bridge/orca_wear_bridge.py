@@ -188,6 +188,9 @@ def extract_request_id(send_output):
 def extract_latest_assistant_reply(read_output):
     """Pull the newest assistant message out of `orca agent read ... --json`."""
     data = json.loads(read_output)
+    # Unwrap the standard Orca CLI envelope: {"ok": true, "result": {...}}
+    if isinstance(data, dict) and isinstance(data.get("result"), dict):
+        data = data["result"]
 
     messages = None
     if isinstance(data, list):
@@ -234,19 +237,20 @@ def run_orca_agent_bot(bot_cfg, payload):
     wait_timeout = int(bot_cfg.get("wait_timeout_sec") or 120)
     text = str(payload.get("text") or "")
 
-    send_argv = [orca_bin, "agent", "send", session_id, text, "--json"]
-    if environment:
-        send_argv += ["--environment", str(environment)]
+    # The Orca CLI expects --environment on send, wait and read alike.
+    env_args = ["--environment", str(environment)] if environment else []
+
+    send_argv = [orca_bin, "agent", "send", session_id, text, "--json"] + env_args
     send_output = _run_orca(send_argv, timeout=30)
     request_id = extract_request_id(send_output)
 
     wait_argv = [
         orca_bin, "agent", "wait", request_id,
         "--timeout", str(wait_timeout), "--json",
-    ]
+    ] + env_args
     _run_orca(wait_argv, timeout=wait_timeout + 30)
 
-    read_argv = [orca_bin, "agent", "read", session_id, "--json"]
+    read_argv = [orca_bin, "agent", "read", session_id, "--json"] + env_args
     read_output = _run_orca(read_argv, timeout=30)
     return extract_latest_assistant_reply(read_output)
 
@@ -298,9 +302,14 @@ def process_webhook(config, payload):
     bot_id = str(payload.get("bot") or "").strip()
     bot_cfg = get_bot_config(config, bot_id) or {}
     title = str(bot_cfg.get("display_name") or bot_id)
+    max_chars = int(
+        bot_cfg.get("max_reply_chars")
+        or config.get("max_reply_chars")
+        or DEFAULT_MAX_CHARS
+    )
     try:
         raw_reply = run_bot(config, bot_id, bot_cfg, payload)
-        reply = format_for_watch(raw_reply)
+        reply = format_for_watch(raw_reply, max_chars=max_chars)
         if not reply:
             reply = "(balasan kosong)"
         publish_to_ntfy(config, title, reply)

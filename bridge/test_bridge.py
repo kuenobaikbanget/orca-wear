@@ -3,6 +3,7 @@
 
 import json
 import os
+import shlex
 import stat
 import sys
 import tempfile
@@ -481,6 +482,21 @@ class OrcaAgentExtractionTest(unittest.TestCase):
             bridge.extract_latest_assistant_reply(json.dumps(data)),
         )
 
+    def test_extract_unwraps_ok_result_envelope(self):
+        data = {
+            "ok": True,
+            "result": {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "enveloped reply"},
+                ]
+            },
+        }
+        self.assertEqual(
+            "enveloped reply",
+            bridge.extract_latest_assistant_reply(json.dumps(data)),
+        )
+
     def test_extract_no_assistant_raises(self):
         data = {"messages": [{"role": "user", "content": "hi"}]}
         with self.assertRaises(RuntimeError):
@@ -522,6 +538,46 @@ class OrcaAgentRunnerTest(unittest.TestCase):
             reply = bridge.run_orca_agent_bot(bot_cfg, payload)
             self.assertEqual("fake reply", reply)
 
+    def test_environment_flag_passed_to_send_wait_and_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_orca = os.path.join(tmp, "orca")
+            log_file = os.path.join(tmp, "argv.log")
+            script = "\n".join([
+                "#!/bin/sh",
+                "echo \"$@\" >> " + shlex.quote(log_file),
+                "if [ \"$2\" = \"send\" ]; then echo '{\"requestId\":\"req_1\"}'; exit 0; fi",
+                "if [ \"$2\" = \"wait\" ]; then echo '{\"ok\":true}'; exit 0; fi",
+                "if [ \"$2\" = \"read\" ]; then echo '{\"ok\":true,\"result\":{\"messages\":[{\"role\":\"assistant\",\"content\":\"env reply\"}]}}'; exit 0; fi",
+                "exit 1",
+                "",
+            ])
+            with open(fake_orca, "w", encoding="utf-8") as handle:
+                handle.write(script)
+            os.chmod(fake_orca, os.stat(fake_orca).st_mode | stat.S_IEXEC)
+
+            bot_cfg = {
+                "mode": "orca_agent",
+                "session_id": "session-1",
+                "orca_bin": fake_orca,
+                "wait_timeout_sec": 5,
+                "environment": "production",
+            }
+            payload = {"bot": "cola", "source": "orca-wear", "via": "voice", "text": "hi"}
+            reply = bridge.run_orca_agent_bot(bot_cfg, payload)
+            self.assertEqual("env reply", reply)
+
+            with open(log_file, "r", encoding="utf-8") as handle:
+                lines = [line for line in handle.read().splitlines() if line.strip()]
+            self.assertEqual(3, len(lines))
+            self.assertIn(" send ", " " + lines[0] + " ")
+            self.assertIn(" wait ", " " + lines[1] + " ")
+            self.assertIn(" read ", " " + lines[2] + " ")
+            for line in lines:
+                self.assertIn(
+                    "--environment production", line,
+                    "expected --environment on: %s" % line,
+                )
+
     def test_runner_propagates_orca_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_orca = os.path.join(tmp, "orca")
@@ -536,6 +592,57 @@ class OrcaAgentRunnerTest(unittest.TestCase):
             }
             with self.assertRaises(RuntimeError):
                 bridge.run_orca_agent_bot(bot_cfg, {"bot": "cola", "text": "hi"})
+
+
+class MaxReplyCharsTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        MockNtfyHandler.reset()
+        cls.ntfy_server, cls.ntfy_port = start_server(MockNtfyHandler)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ntfy_server.shutdown()
+        cls.ntfy_server.server_close()
+
+    def setUp(self):
+        MockNtfyHandler.reset()
+
+    def _run_and_get_body(self, config):
+        bridge.process_webhook(config, {
+            "bot": "betmen",
+            "source": "orca-wear",
+            "via": "voice",
+            "text": "hi",
+        })
+        self.assertTrue(MockNtfyHandler.received, "expected an ntfy publish")
+        return MockNtfyHandler.received[-1]["body"]
+
+    def test_global_max_reply_chars(self):
+        config = make_config(self.ntfy_port, max_reply_chars=60)
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('word ' * 100)",
+        ]
+        body = self._run_and_get_body(config)
+        self.assertLessEqual(len(body), 60)
+
+    def test_bot_level_max_reply_chars_overrides_global(self):
+        config = make_config(self.ntfy_port, max_reply_chars=500)
+        config["bots"]["betmen"]["max_reply_chars"] = 40
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('word ' * 100)",
+        ]
+        body = self._run_and_get_body(config)
+        self.assertLessEqual(len(body), 40)
+
+    def test_default_max_reply_chars_when_unconfigured(self):
+        config = make_config(self.ntfy_port)
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('word ' * 2000)",
+        ]
+        body = self._run_and_get_body(config)
+        self.assertLessEqual(len(body), bridge.DEFAULT_MAX_CHARS)
 
 
 if __name__ == "__main__":

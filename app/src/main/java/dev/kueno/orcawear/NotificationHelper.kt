@@ -91,6 +91,12 @@ object NotificationHelper {
         }
     }
 
+    fun cancelReplyNotification(context: Context, botId: String) {
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(replyNotificationId(botId))
+        }
+    }
+
     private fun buildReplyNotification(context: Context, bot: BotConfig, text: String): Notification {
         val requestCode = bot.id.hashCode()
         val openIntent = PendingIntent.getActivity(

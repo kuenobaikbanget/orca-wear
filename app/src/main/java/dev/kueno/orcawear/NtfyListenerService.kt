@@ -3,7 +3,9 @@ package dev.kueno.orcawear
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.IBinder
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.kueno.orcawear.model.BackgroundNotifyMode
 import kotlinx.coroutines.CoroutineScope
@@ -33,17 +35,22 @@ class NtfyListenerService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val repository = (application as OrcaWearApplication).chatRepository
 
-        if (repository.state.value.isAppInForeground) {
+        // Always promote to foreground first: Wear OS 5 (targetSdk 35) throws
+        // ForegroundServiceDidNotStartInTimeException when stopSelf() runs before
+        // startForeground() was called (e.g. quick onStop -> onStart around voice input).
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NotificationHelper.LISTENER_NOTIFICATION_ID,
+                NotificationHelper.buildListenerNotification(this),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } catch (_: Exception) {
             stopSelf()
             return START_NOT_STICKY
         }
 
-        try {
-            startForeground(
-                NotificationHelper.LISTENER_NOTIFICATION_ID,
-                NotificationHelper.buildListenerNotification(this)
-            )
-        } catch (_: Exception) {
+        if (repository.state.value.isAppInForeground) {
             stopSelf()
             return START_NOT_STICKY
         }

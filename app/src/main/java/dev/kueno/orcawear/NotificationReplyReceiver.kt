@@ -23,5 +23,7 @@ class NotificationReplyReceiver : BroadcastReceiver() {
 
         val app = context.applicationContext as? OrcaWearApplication ?: return
         app.chatRepository.sendDirectReply(botId, text)
+        // Dismiss the notification so the Wear OS Direct Reply UI stops spinning.
+        NotificationHelper.cancelReplyNotification(context, botId)
     }
 }
