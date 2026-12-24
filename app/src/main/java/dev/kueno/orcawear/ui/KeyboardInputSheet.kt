@@ -30,6 +30,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
+import androidx.wear.compose.foundation.lazy.ScalingLazyListAnchorType
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
@@ -69,7 +70,9 @@ fun KeyboardInputSheet(
     ) {
         ScalingLazyColumn(
             state = listState,
-            contentPadding = PaddingValues(top = 26.dp, bottom = 36.dp, start = 16.dp, end = 16.dp),
+            autoCentering = null,
+            anchorType = ScalingLazyListAnchorType.ItemStart,
+            contentPadding = PaddingValues(top = 24.dp, bottom = 36.dp, start = 16.dp, end = 16.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
