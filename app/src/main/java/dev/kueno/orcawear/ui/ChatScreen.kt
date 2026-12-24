@@ -41,8 +41,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.wear.compose.foundation.lazy.AutoCenteringParams
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
+import androidx.wear.compose.foundation.lazy.ScalingLazyListAnchorType
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
@@ -186,12 +186,13 @@ private fun ChatThreadScreen(
             } else {
                 ScalingLazyColumn(
                     state = listState,
-                    autoCentering = AutoCenteringParams(itemIndex = 0),
+                    autoCentering = null,
+                    anchorType = ScalingLazyListAnchorType.ItemStart,
                     contentPadding = PaddingValues(
-                        top = 56.dp,
-                        bottom = 66.dp,
-                        start = 14.dp,
-                        end = 14.dp
+                        top = 66.dp,
+                        bottom = 78.dp,
+                        start = 16.dp,
+                        end = 16.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
