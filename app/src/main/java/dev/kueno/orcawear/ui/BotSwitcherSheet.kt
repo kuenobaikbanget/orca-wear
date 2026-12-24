@@ -68,14 +68,18 @@ fun BotSwitcherSheet(
     onCycleBackgroundNotifyMode: () -> Unit,
     onCycleVoiceLanguage: () -> Unit,
     onClearActiveChat: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    isBackgroundPreview: Boolean = false
 ) {
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
     var armedClear by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        runCatching { focusRequester.requestFocus() }
+        // Background previews (swipe-to-dismiss reveal) must not steal rotary focus.
+        if (!isBackgroundPreview) {
+            runCatching { focusRequester.requestFocus() }
+        }
     }
 
     Scaffold(
@@ -91,9 +95,15 @@ fun BotSwitcherSheet(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
                 .fillMaxSize()
-                .rotaryScrollable(
-                    behavior = RotaryScrollableDefaults.behavior(scrollableState = listState),
-                    focusRequester = focusRequester
+                .then(
+                    if (isBackgroundPreview) {
+                        Modifier
+                    } else {
+                        Modifier.rotaryScrollable(
+                            behavior = RotaryScrollableDefaults.behavior(scrollableState = listState),
+                            focusRequester = focusRequester
+                        )
+                    }
                 )
         ) {
             item(key = "header") {

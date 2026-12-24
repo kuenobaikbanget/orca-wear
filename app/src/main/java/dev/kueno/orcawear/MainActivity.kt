@@ -92,7 +92,8 @@ class MainActivity : ComponentActivity() {
                     onCycleVoiceLanguage = viewModel::cycleVoiceLanguage,
                     onClearActiveChat = viewModel::clearActiveChat,
                     onConfirmPendingVoice = viewModel::confirmPendingVoice,
-                    onCancelPendingVoice = viewModel::cancelPendingVoice
+                    onCancelPendingVoice = viewModel::cancelPendingVoice,
+                    onExitApp = ::finish
                 )
             }
         }

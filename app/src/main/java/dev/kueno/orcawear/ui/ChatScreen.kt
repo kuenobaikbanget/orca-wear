@@ -1,5 +1,6 @@
 package dev.kueno.orcawear.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -28,6 +29,7 @@ import dev.kueno.orcawear.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,11 +47,13 @@ import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.ScalingLazyListAnchorType
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
+import androidx.wear.compose.foundation.rememberSwipeToDismissBoxState
 import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
 import androidx.wear.compose.foundation.rotary.rotaryScrollable
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.PositionIndicator
 import androidx.wear.compose.material.Scaffold
+import androidx.wear.compose.material.SwipeToDismissBox
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import androidx.wear.compose.material.TimeTextDefaults
@@ -60,6 +64,13 @@ import dev.kueno.orcawear.model.SendStatus
 import dev.kueno.orcawear.network.NtfyConnectionState
 import dev.kueno.orcawear.ui.theme.OrcaColors
 import dev.kueno.orcawear.ui.theme.parseHexColor
+
+private enum class SwipeLayer {
+    CHAT,
+    VOICE_CONFIRM,
+    KEYBOARD,
+    BOT_SWITCHER
+}
 
 @Composable
 fun OrcaWearApp(
@@ -77,61 +88,142 @@ fun OrcaWearApp(
     onCycleVoiceLanguage: () -> Unit,
     onClearActiveChat: () -> Unit,
     onConfirmPendingVoice: () -> Unit,
-    onCancelPendingVoice: () -> Unit
+    onCancelPendingVoice: () -> Unit,
+    onExitApp: () -> Unit
 ) {
+    val layer = when {
+        state.pendingVoiceConfirmText != null -> SwipeLayer.VOICE_CONFIRM
+        state.activeSheet == ActiveSheet.KEYBOARD_INPUT -> SwipeLayer.KEYBOARD
+        state.activeSheet == ActiveSheet.BOT_SWITCHER -> SwipeLayer.BOT_SWITCHER
+        else -> SwipeLayer.CHAT
+    }
+
+    // Swipe-back and the physical Back button share the same per-layer action:
+    // chat -> bot picker, overlays -> dismiss, bot picker -> exit the app.
+    val onNavigateBack: () -> Unit = {
+        when (layer) {
+            SwipeLayer.CHAT -> onOpenBotSwitcher()
+            SwipeLayer.VOICE_CONFIRM -> onCancelPendingVoice()
+            SwipeLayer.KEYBOARD -> onDismissSheet()
+            SwipeLayer.BOT_SWITCHER -> onExitApp()
+        }
+    }
+
+    BackHandler(onBack = onNavigateBack)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(OrcaColors.PureBlack)
     ) {
-        ChatThreadScreen(
-            state = state,
-            onLaunchVoice = onLaunchVoice,
-            onOpenBotSwitcher = onOpenBotSwitcher,
-            onOpenKeyboardSheet = onOpenKeyboardSheet,
-            onRetryMessage = onRetryMessage
-        )
+        // Keyed by the active layer so every transition gets a fresh
+        // SwipeToDismissBoxState that starts cleanly at Default.
+        key(layer) {
+            SwipeToDismissBox(
+                onDismissed = onNavigateBack,
+                modifier = Modifier.fillMaxSize(),
+                state = rememberSwipeToDismissBoxState(),
+                hasBackground = true
+            ) { isBackground ->
+                when (layer) {
+                    SwipeLayer.CHAT -> {
+                        if (isBackground) {
+                            // Non-interactive preview revealed while dragging;
+                            // a completed swipe opens the real Bot Picker.
+                            BotSwitcherSheet(
+                                bots = state.config.bots,
+                                activeBot = state.activeBot,
+                                messageCounts = state.messageCounts,
+                                unreadCountsByBot = state.unreadCountsByBot,
+                                voiceAutoSend = state.voiceAutoSend,
+                                backgroundNotifyMode = state.backgroundNotifyMode,
+                                voiceLanguage = state.voiceLanguage,
+                                avatarVersion = state.avatarVersion,
+                                onSelectBot = {},
+                                onToggleVoiceAutoSend = {},
+                                onCycleBackgroundNotifyMode = {},
+                                onCycleVoiceLanguage = {},
+                                onClearActiveChat = {},
+                                onDismiss = {},
+                                isBackgroundPreview = true
+                            )
+                        } else {
+                            ChatThreadScreen(
+                                state = state,
+                                onLaunchVoice = onLaunchVoice,
+                                onOpenBotSwitcher = onOpenBotSwitcher,
+                                onOpenKeyboardSheet = onOpenKeyboardSheet,
+                                onRetryMessage = onRetryMessage
+                            )
+                        }
+                    }
 
-        when (state.activeSheet) {
-            ActiveSheet.BOT_SWITCHER -> {
-                BotSwitcherSheet(
-                    bots = state.config.bots,
-                    activeBot = state.activeBot,
-                    messageCounts = state.messageCounts,
-                    unreadCountsByBot = state.unreadCountsByBot,
-                    voiceAutoSend = state.voiceAutoSend,
-                    backgroundNotifyMode = state.backgroundNotifyMode,
-                    voiceLanguage = state.voiceLanguage,
-                    avatarVersion = state.avatarVersion,
-                    onSelectBot = onSelectBot,
-                    onToggleVoiceAutoSend = onToggleVoiceAutoSend,
-                    onCycleBackgroundNotifyMode = onCycleBackgroundNotifyMode,
-                    onCycleVoiceLanguage = onCycleVoiceLanguage,
-                    onClearActiveChat = onClearActiveChat,
-                    onDismiss = onDismissSheet
-                )
+                    SwipeLayer.VOICE_CONFIRM -> {
+                        if (isBackground) {
+                            ChatThreadScreen(
+                                state = state,
+                                onLaunchVoice = onLaunchVoice,
+                                onOpenBotSwitcher = onOpenBotSwitcher,
+                                onOpenKeyboardSheet = onOpenKeyboardSheet,
+                                onRetryMessage = onRetryMessage
+                            )
+                        } else {
+                            VoiceConfirmOverlay(
+                                bot = state.activeBot,
+                                recognizedText = state.pendingVoiceConfirmText.orEmpty(),
+                                onConfirm = onConfirmPendingVoice,
+                                onCancel = onCancelPendingVoice
+                            )
+                        }
+                    }
+
+                    SwipeLayer.KEYBOARD -> {
+                        if (isBackground) {
+                            ChatThreadScreen(
+                                state = state,
+                                onLaunchVoice = onLaunchVoice,
+                                onOpenBotSwitcher = onOpenBotSwitcher,
+                                onOpenKeyboardSheet = onOpenKeyboardSheet,
+                                onRetryMessage = onRetryMessage
+                            )
+                        } else {
+                            KeyboardInputSheet(
+                                bot = state.activeBot,
+                                onQuickReply = onQuickReply,
+                                onOpenSystemKeyboard = onLaunchSystemKeyboard,
+                                onDismiss = onDismissSheet
+                            )
+                        }
+                    }
+
+                    SwipeLayer.BOT_SWITCHER -> {
+                        if (isBackground) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(OrcaColors.PureBlack)
+                            )
+                        } else {
+                            BotSwitcherSheet(
+                                bots = state.config.bots,
+                                activeBot = state.activeBot,
+                                messageCounts = state.messageCounts,
+                                unreadCountsByBot = state.unreadCountsByBot,
+                                voiceAutoSend = state.voiceAutoSend,
+                                backgroundNotifyMode = state.backgroundNotifyMode,
+                                voiceLanguage = state.voiceLanguage,
+                                avatarVersion = state.avatarVersion,
+                                onSelectBot = onSelectBot,
+                                onToggleVoiceAutoSend = onToggleVoiceAutoSend,
+                                onCycleBackgroundNotifyMode = onCycleBackgroundNotifyMode,
+                                onCycleVoiceLanguage = onCycleVoiceLanguage,
+                                onClearActiveChat = onClearActiveChat,
+                                onDismiss = onDismissSheet
+                            )
+                        }
+                    }
+                }
             }
-
-            ActiveSheet.KEYBOARD_INPUT -> {
-                KeyboardInputSheet(
-                    bot = state.activeBot,
-                    onQuickReply = onQuickReply,
-                    onOpenSystemKeyboard = onLaunchSystemKeyboard,
-                    onDismiss = onDismissSheet
-                )
-            }
-
-            ActiveSheet.NONE -> Unit
-        }
-
-        val pendingVoice = state.pendingVoiceConfirmText
-        if (pendingVoice != null) {
-            VoiceConfirmOverlay(
-                bot = state.activeBot,
-                recognizedText = pendingVoice,
-                onConfirm = onConfirmPendingVoice,
-                onCancel = onCancelPendingVoice
-            )
         }
     }
 }
