@@ -1,6 +1,7 @@
 package dev.kueno.orcawear
 
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.NtfyAttachment
 import dev.kueno.orcawear.network.NtfyStreamClient
 import dev.kueno.orcawear.network.NtfyStreamParser
 import kotlinx.coroutines.flow.take
@@ -9,8 +10,10 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.TimeUnit
 
@@ -58,6 +61,78 @@ class NtfyStreamTest {
         assertEquals("abc123", parsed!!.id)
         assertEquals("Cola", parsed.title)
         assertEquals("Build hijau!", parsed.message)
+    }
+
+    @Test
+    fun `parses image-only attachment events with missing or blank message`() {
+        val missingMessage = """{"id":"a1","time":1700000010,"event":"message","topic":"mytopic","attachment":{"name":"photo.png","type":"image/png","size":1234,"url":"https://ntfy.sh/file/photo.png"}}"""
+        val parsed = NtfyStreamParser.parseLine(missingMessage)
+        assertNotNull(parsed)
+        assertEquals("a1", parsed!!.id)
+        assertNull(parsed.message)
+        assertNotNull(parsed.attachment)
+        assertEquals("photo.png", parsed.attachment!!.name)
+        assertEquals("image/png", parsed.attachment!!.type)
+        assertEquals("https://ntfy.sh/file/photo.png", parsed.attachment!!.url)
+        assertEquals(1234L, parsed.attachment!!.size)
+
+        val blankMessage = """{"id":"a2","time":1700000011,"event":"message","topic":"mytopic","message":"   ","attachment":{"name":"photo.png","type":"image/png","url":"https://ntfy.sh/file/photo.png"}}"""
+        assertNotNull(NtfyStreamParser.parseLine(blankMessage))
+    }
+
+    @Test
+    fun `parses text plus image attachment events`() {
+        val line = """{"id":"b1","time":1700000010,"event":"message","topic":"mytopic","title":"Cola","message":"Lihat foto ini","attachment":{"name":"photo.jpg","type":"image/jpeg","size":999,"url":"https://ntfy.sh/file/photo.jpg"}}"""
+        val parsed = NtfyStreamParser.parseLine(line)
+        assertNotNull(parsed)
+        assertEquals("Lihat foto ini", parsed!!.message)
+        assertEquals("Cola", parsed.title)
+        assertEquals("photo.jpg", parsed.attachment?.name)
+        assertEquals("https://ntfy.sh/file/photo.jpg", parsed.attachment?.url)
+    }
+
+    @Test
+    fun `parses non-image file attachment events`() {
+        val line = """{"id":"c1","time":1700000010,"event":"message","topic":"mytopic","attachment":{"name":"report.pdf","type":"application/pdf","size":4096,"url":"https://ntfy.sh/file/report.pdf"}}"""
+        val parsed = NtfyStreamParser.parseLine(line)
+        assertNotNull(parsed)
+        assertEquals("report.pdf", parsed!!.attachment?.name)
+        assertEquals("application/pdf", parsed.attachment?.type)
+        assertFalse(NtfyStreamParser.isImageAttachment(parsed.attachment))
+    }
+
+    @Test
+    fun `drops message events with neither message nor attachment url`() {
+        val noContent = """{"id":"d1","time":1700000010,"event":"message","topic":"mytopic"}"""
+        assertNull(NtfyStreamParser.parseLine(noContent))
+
+        val blankBoth = """{"id":"d2","time":1700000010,"event":"message","topic":"mytopic","message":"  ","attachment":{"name":"x.png","type":"image/png","url":""}}"""
+        assertNull(NtfyStreamParser.parseLine(blankBoth))
+    }
+
+    @Test
+    fun `isImageAttachment detects images by mime type or file extension`() {
+        assertFalse(NtfyStreamParser.isImageAttachment(null))
+        assertFalse(NtfyStreamParser.isImageAttachment(NtfyAttachment()))
+
+        // MIME type checks (case-insensitive).
+        assertTrue(NtfyStreamParser.isImageAttachment(NtfyAttachment(type = "image/png")))
+        assertTrue(NtfyStreamParser.isImageAttachment(NtfyAttachment(type = "IMAGE/JPEG")))
+        assertTrue(NtfyStreamParser.isImageAttachment(NtfyAttachment(type = "image/webp")))
+
+        // Extension checks on name (case-insensitive).
+        assertTrue(NtfyStreamParser.isImageAttachment(NtfyAttachment(name = "photo.PNG")))
+        assertTrue(NtfyStreamParser.isImageAttachment(NtfyAttachment(name = "scan.jpeg")))
+        assertTrue(NtfyStreamParser.isImageAttachment(NtfyAttachment(name = "anim.gif")))
+
+        // Extension checks on URL, ignoring query strings and fragments.
+        assertTrue(NtfyStreamParser.isImageAttachment(NtfyAttachment(url = "https://ntfy.sh/file/pic.webp?size=2")))
+        assertTrue(NtfyStreamParser.isImageAttachment(NtfyAttachment(url = "https://ntfy.sh/file/pic.jpg#frag")))
+
+        // Non-image files stay false even with plausible names.
+        assertFalse(NtfyStreamParser.isImageAttachment(NtfyAttachment(name = "report.pdf", type = "application/pdf", url = "https://ntfy.sh/file/report.pdf")))
+        assertFalse(NtfyStreamParser.isImageAttachment(NtfyAttachment(name = "notes.txt", url = "https://ntfy.sh/file/notes.txt")))
+        assertFalse(NtfyStreamParser.isImageAttachment(NtfyAttachment(type = "video/mp4", url = "https://ntfy.sh/file/clip.mp4")))
     }
 
     @Test

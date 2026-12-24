@@ -145,14 +145,31 @@ fun OrcaWearApp(
         else -> SwipeLayer.CHAT
     }
 
+    // Fullscreen attachment image viewer, hoisted here so the Back button and
+    // swipe-back dismiss the viewer before any per-layer navigation happens.
+    var viewerImageUrl by remember { mutableStateOf<String?>(null) }
+    var viewerImageName by remember { mutableStateOf<String?>(null) }
+    val dismissViewer: () -> Unit = {
+        viewerImageUrl = null
+        viewerImageName = null
+    }
+    val onOpenImage: (String, String?) -> Unit = { url, name ->
+        viewerImageUrl = url
+        viewerImageName = name
+    }
+
     // Swipe-back and the physical Back button share the same per-layer action:
-    // chat -> bot picker, overlays -> dismiss, bot picker -> exit the app.
+    // viewer -> dismiss, chat -> bot picker, overlays -> dismiss, bot picker -> exit.
     val onNavigateBack: () -> Unit = {
-        when (layer) {
-            SwipeLayer.CHAT -> onOpenBotSwitcher()
-            SwipeLayer.VOICE_CONFIRM -> onCancelPendingVoice()
-            SwipeLayer.KEYBOARD -> onDismissSheet()
-            SwipeLayer.BOT_SWITCHER -> onExitApp()
+        if (viewerImageUrl != null) {
+            dismissViewer()
+        } else {
+            when (layer) {
+                SwipeLayer.CHAT -> onOpenBotSwitcher()
+                SwipeLayer.VOICE_CONFIRM -> onCancelPendingVoice()
+                SwipeLayer.KEYBOARD -> onDismissSheet()
+                SwipeLayer.BOT_SWITCHER -> onExitApp()
+            }
         }
     }
 
@@ -200,7 +217,8 @@ fun OrcaWearApp(
                                 onLaunchVoice = onLaunchVoice,
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
-                                onRetryMessage = onRetryMessage
+                                onRetryMessage = onRetryMessage,
+                                onOpenImage = onOpenImage
                             )
                         }
                     }
@@ -212,7 +230,8 @@ fun OrcaWearApp(
                                 onLaunchVoice = onLaunchVoice,
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
-                                onRetryMessage = onRetryMessage
+                                onRetryMessage = onRetryMessage,
+                                onOpenImage = onOpenImage
                             )
                         } else {
                             VoiceConfirmOverlay(
@@ -231,7 +250,8 @@ fun OrcaWearApp(
                                 onLaunchVoice = onLaunchVoice,
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
-                                onRetryMessage = onRetryMessage
+                                onRetryMessage = onRetryMessage,
+                                onOpenImage = onOpenImage
                             )
                         } else {
                             KeyboardInputSheet(
@@ -272,6 +292,19 @@ fun OrcaWearApp(
                 }
             }
         }
+
+        // Fullscreen attachment viewer overlays every layer; its own
+        // SwipeToDismissBox consumes swipe-back while it is showing.
+        val openViewerUrl = viewerImageUrl
+        if (openViewerUrl != null) {
+            FullscreenImageViewer(
+                imageUrl = openViewerUrl,
+                attachmentName = viewerImageName,
+                ntfyBaseUrl = state.config.ntfyBaseUrl,
+                ntfyToken = state.config.ntfyToken,
+                onDismiss = dismissViewer
+            )
+        }
     }
 }
 
@@ -281,7 +314,8 @@ private fun ChatThreadScreen(
     onLaunchVoice: () -> Unit,
     onOpenBotSwitcher: () -> Unit,
     onOpenKeyboardSheet: () -> Unit,
-    onRetryMessage: (String) -> Unit
+    onRetryMessage: (String) -> Unit,
+    onOpenImage: (String, String?) -> Unit
 ) {
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
@@ -407,7 +441,10 @@ private fun ChatThreadScreen(
                                 bot = state.activeBot,
                                 message = message,
                                 avatarVersion = state.avatarVersion,
-                                animateEntrance = animateEntrance
+                                animateEntrance = animateEntrance,
+                                ntfyBaseUrl = state.config.ntfyBaseUrl,
+                                ntfyToken = state.config.ntfyToken,
+                                onOpenImage = onOpenImage
                             )
                         }
                     }
@@ -719,10 +756,14 @@ private fun BotBubble(
     bot: BotConfig,
     message: ChatMessage,
     avatarVersion: Int,
-    animateEntrance: Boolean
+    animateEntrance: Boolean,
+    ntfyBaseUrl: String,
+    ntfyToken: String,
+    onOpenImage: (String, String?) -> Unit
 ) {
     val entranceModifier = rememberEntranceModifier(animateEntrance)
     val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
+    val imageUrl = message.imageUrl
 
     Box(
         contentAlignment = Alignment.CenterStart,
@@ -736,11 +777,11 @@ private fun BotBubble(
                 .clip(BotBubbleShape)
                 .background(OrcaColors.BotSurface)
                 .border(1.dp, OrcaColors.BotBorder, BotBubbleShape)
-                .padding(horizontal = 11.dp, vertical = 8.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.padding(start = 11.dp, end = 11.dp, top = 8.dp)
             ) {
                 BotAvatar(
                     bot = bot,
@@ -764,14 +805,35 @@ private fun BotBubble(
                 )
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
+            if (imageUrl != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                // Full bubble-width thumbnail; tapping opens the fullscreen viewer.
+                AttachmentImagePreview(
+                    imageUrl = imageUrl,
+                    attachmentName = message.attachmentName,
+                    ntfyBaseUrl = ntfyBaseUrl,
+                    ntfyToken = ntfyToken,
+                    onClick = { onOpenImage(imageUrl, message.attachmentName) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
-            Text(
-                text = message.text,
-                color = OrcaColors.TextPrimary,
-                fontSize = 12.5.sp,
-                lineHeight = 16.5.sp
-            )
+            if (message.text.isNotBlank()) {
+                Text(
+                    text = message.text,
+                    color = OrcaColors.TextPrimary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.5.sp,
+                    modifier = Modifier.padding(
+                        start = 11.dp,
+                        end = 11.dp,
+                        top = if (imageUrl != null) 6.dp else 4.dp,
+                        bottom = 8.dp
+                    )
+                )
+            } else if (imageUrl != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+            }
         }
     }
 }

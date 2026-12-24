@@ -14,6 +14,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ChatMessage
 
 object NotificationHelper {
 
@@ -82,12 +83,26 @@ object NotificationHelper {
             .build()
     }
 
-    fun postReplyNotification(context: Context, bot: BotConfig, text: String) {
+    fun postReplyNotification(context: Context, bot: BotConfig, message: ChatMessage) {
         if (!hasNotificationPermission(context)) return
         ensureChannels(context)
-        val notification = buildReplyNotification(context, bot, text)
+        val notification = buildReplyNotification(context, bot, previewText(message))
         runCatching {
             NotificationManagerCompat.from(context).notify(replyNotificationId(bot.id), notification)
+        }
+    }
+
+    /**
+     * Notification preview line for an incoming message. Image-only messages have
+     * blank text, so they fall back to a friendly label instead of an empty preview.
+     */
+    internal fun previewText(message: ChatMessage): String {
+        val text = message.text.trim()
+        if (text.isNotEmpty()) return text
+        return if (message.imageUrl != null) {
+            "📷 Gambar"
+        } else {
+            "📎 ${message.attachmentName ?: "Lampiran"}"
         }
     }
 
