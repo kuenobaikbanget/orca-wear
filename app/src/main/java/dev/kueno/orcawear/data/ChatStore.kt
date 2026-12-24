@@ -84,11 +84,23 @@ class ChatStore(
         true
     }
 
-    fun updateMessageStatus(botId: String, messageId: String, status: SendStatus): List<ChatMessage> =
+    fun updateMessageStatus(
+        botId: String,
+        messageId: String,
+        status: SendStatus,
+        errorReason: String? = null
+    ): List<ChatMessage> =
         synchronized(lock) {
             val current = state.messagesByBot[botId].orEmpty()
             val updatedList = current.map { msg ->
-                if (msg.id == messageId) msg.copy(status = status) else msg
+                if (msg.id == messageId) {
+                    msg.copy(
+                        status = status,
+                        errorReason = if (status == SendStatus.FAILED) errorReason else null
+                    )
+                } else {
+                    msg
+                }
             }
             val updatedMap = state.messagesByBot.toMutableMap().apply {
                 put(botId, updatedList)
@@ -108,6 +120,40 @@ class ChatStore(
 
     fun hasSeenExternalId(externalId: String): Boolean = synchronized(lock) {
         externalId in state.seenExternalIds
+    }
+
+    fun getUnreadCounts(): Map<String, Int> = synchronized(lock) {
+        state.unreadCountsByBot
+    }
+
+    fun incrementUnread(botId: String): Int = synchronized(lock) {
+        val updated = state.unreadCountsByBot.toMutableMap().apply {
+            put(botId, (get(botId) ?: 0) + 1)
+        }
+        state = state.copy(unreadCountsByBot = updated)
+        saveToDisk(state)
+        updated[botId] ?: 0
+    }
+
+    fun clearUnread(botId: String) = synchronized(lock) {
+        if (state.unreadCountsByBot.containsKey(botId)) {
+            val updated = state.unreadCountsByBot.toMutableMap().apply {
+                remove(botId)
+            }
+            state = state.copy(unreadCountsByBot = updated)
+            saveToDisk(state)
+        }
+    }
+
+    fun getLastNtfyEventTimeSec(): Long = synchronized(lock) {
+        state.lastNtfyEventTimeSec
+    }
+
+    fun updateLastNtfyEventTimeSec(eventTimeSec: Long) = synchronized(lock) {
+        if (eventTimeSec > state.lastNtfyEventTimeSec) {
+            state = state.copy(lastNtfyEventTimeSec = eventTimeSec)
+            saveToDisk(state)
+        }
     }
 
     private fun loadFromDisk(): PersistedStoreData {

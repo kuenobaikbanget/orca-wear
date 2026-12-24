@@ -28,10 +28,11 @@ object NtfyStreamParser {
         isLenient = true
     }
 
-    fun buildStreamUrl(ntfyBaseUrl: String, ntfyTopic: String): String {
+    fun buildStreamUrl(ntfyBaseUrl: String, ntfyTopic: String, since: String = "24h"): String {
         val base = ntfyBaseUrl.trim().trimEnd('/').ifBlank { "https://ntfy.sh" }
         val topic = ntfyTopic.trim().trimStart('/').trimEnd('/')
-        return "$base/$topic/json?since=24h"
+        val sinceValue = since.trim().ifBlank { "24h" }
+        return "$base/$topic/json?since=$sinceValue"
     }
 
     fun parseLine(line: String): NtfyEvent? {
@@ -104,6 +105,7 @@ class NtfyStreamClient(
         ntfyBaseUrl: String,
         ntfyTopic: String,
         ntfyToken: String = "",
+        initialSinceSec: Long = 0L,
         onStateChange: (NtfyConnectionState) -> Unit = {}
     ): Flow<NtfyEvent> = flow {
         if (ntfyTopic.isBlank()) {
@@ -111,7 +113,7 @@ class NtfyStreamClient(
             return@flow
         }
 
-        val url = NtfyStreamParser.buildStreamUrl(ntfyBaseUrl, ntfyTopic)
+        var lastEventTimeSec = initialSinceSec.coerceAtLeast(0L)
         var backoffMs = INITIAL_BACKOFF_MS
 
         while (currentCoroutineContext().isActive) {
@@ -123,10 +125,13 @@ class NtfyStreamClient(
                 }
             )
 
+            val since = if (lastEventTimeSec > 0L) lastEventTimeSec.toString() else "24h"
+            val url = NtfyStreamParser.buildStreamUrl(ntfyBaseUrl, ntfyTopic, since)
+
             val requestBuilder = Request.Builder()
                 .url(url)
                 .header("Accept", "application/x-ndjson")
-                .header("User-Agent", "orca-wear/1.0")
+                .header("User-Agent", "orca-wear/1.1")
 
             if (ntfyToken.isNotBlank()) {
                 requestBuilder.header("Authorization", "Bearer ${ntfyToken.trim()}")
@@ -147,6 +152,9 @@ class NtfyStreamClient(
                         val line = source.readUtf8Line() ?: break
                         val parsed = NtfyStreamParser.parseLine(line)
                         if (parsed != null) {
+                            if (parsed.time > lastEventTimeSec) {
+                                lastEventTimeSec = parsed.time
+                            }
                             emit(parsed)
                         }
                     }

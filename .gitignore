@@ -22,3 +22,7 @@ app/src/main/assets/bots.local.json
 captures/
 .externalNativeBuild/
 .cxx/
+
+# Python
+__pycache__/
+*.pyc

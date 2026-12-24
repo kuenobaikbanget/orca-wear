@@ -126,4 +126,28 @@ class ConfigLoaderTest {
         assertTrue(loaded.config.bots.size == 3)
         assertEquals("https://ntfy.sh", loaded.config.ntfyBaseUrl)
     }
+
+    @Test
+    fun `parses and trims webhookToken per bot`() {
+        val config = ConfigLoader.parseConfig(
+            """
+            {
+              "bots": [
+                { "id": "cola", "name": "Cola", "webhookUrl": "https://hook/cola", "webhookToken": "  tok_abc_123  " }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        assertEquals("tok_abc_123", config.bots.single().webhookToken)
+    }
+
+    @Test
+    fun `defaults webhookToken to empty when missing from config`() {
+        val config = ConfigLoader.parseConfig(
+            """{"bots":[{"id":"cola","name":"Cola","webhookUrl":"https://hook/cola"}]}"""
+        )
+
+        assertEquals("", config.bots.single().webhookToken)
+    }
 }

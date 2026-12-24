@@ -1,0 +1,31 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8788,
+  "webhook_token": "change-me-global-token",
+  "ntfy_base_url": "https://ntfy.sh",
+  "ntfy_topic": "your-private-orca-topic",
+  "ntfy_token": "",
+  "bots": {
+    "cola": {
+      "display_name": "Cola",
+      "token": "change-me-cola-token",
+      "mode": "orca_agent",
+      "session_id": "YOUR_ORCA_SESSION_ID",
+      "environment": "",
+      "wait_timeout_sec": 120,
+      "orca_bin": "orca"
+    },
+    "betmen": {
+      "display_name": "Betmen",
+      "mode": "command",
+      "argv": ["/opt/orca-bots/betmen.sh"],
+      "timeout_sec": 120
+    },
+    "cimol": {
+      "display_name": "Cimol",
+      "mode": "command",
+      "command": "/opt/orca-bots/cimol.sh --fast",
+      "timeout_sec": 60
+    }
+  }
+}

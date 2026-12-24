@@ -8,7 +8,8 @@ data class BotConfig(
     val name: String,
     val host: String = "",
     val accentHex: String = "#38BDF8",
-    val webhookUrl: String = ""
+    val webhookUrl: String = "",
+    val webhookToken: String = ""
 )
 
 @Serializable
@@ -33,6 +34,20 @@ enum class SendStatus {
 }
 
 @Serializable
+enum class BackgroundNotifyMode {
+    OFF,
+    SMART_WINDOW,
+    ALWAYS_ON
+}
+
+@Serializable
+enum class VoiceLanguage {
+    AUTO,
+    ID,
+    EN
+}
+
+@Serializable
 data class ChatMessage(
     val id: String,
     val botId: String,
@@ -41,20 +56,25 @@ data class ChatMessage(
     val timestampMs: Long,
     val status: SendStatus = SendStatus.SENT,
     val via: String? = null,
-    val externalId: String? = null
+    val externalId: String? = null,
+    val errorReason: String? = null
 )
 
 @Serializable
 data class AppSettings(
     val activeBotId: String = "cola",
-    val voiceAutoSend: Boolean = true
+    val voiceAutoSend: Boolean = true,
+    val backgroundNotifyMode: BackgroundNotifyMode = BackgroundNotifyMode.SMART_WINDOW,
+    val voiceLanguage: VoiceLanguage = VoiceLanguage.AUTO
 )
 
 @Serializable
 data class PersistedStoreData(
     val messagesByBot: Map<String, List<ChatMessage>> = emptyMap(),
     val seenExternalIds: List<String> = emptyList(),
-    val settings: AppSettings = AppSettings()
+    val settings: AppSettings = AppSettings(),
+    val lastNtfyEventTimeSec: Long = 0L,
+    val unreadCountsByBot: Map<String, Int> = emptyMap()
 )
 
 @Serializable

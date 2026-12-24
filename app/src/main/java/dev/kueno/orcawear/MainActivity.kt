@@ -1,8 +1,11 @@
 package dev.kueno.orcawear
 
+import android.Manifest
 import android.app.RemoteInput
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.widget.Toast
@@ -12,7 +15,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
 import androidx.wear.input.RemoteInputIntentHelper
+import dev.kueno.orcawear.model.VoiceLanguage
+import dev.kueno.orcawear.model.BackgroundNotifyMode
 import dev.kueno.orcawear.ui.ActiveSheet
 import dev.kueno.orcawear.ui.ChatViewModel
 import dev.kueno.orcawear.ui.OrcaWearApp
@@ -21,6 +27,8 @@ import dev.kueno.orcawear.ui.theme.OrcaWearTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: ChatViewModel by viewModels()
+
+    private var notificationPermissionRequested = false
 
     private val voiceRecognizerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -46,6 +54,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(
+                this,
+                "Izin notifikasi ditolak — notifikasi background tidak akan tampil",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -65,6 +85,11 @@ class MainActivity : ComponentActivity() {
                     onQuickReply = { text -> viewModel.sendMessage(text = text, via = "keyboard") },
                     onRetryMessage = viewModel::retryMessage,
                     onToggleVoiceAutoSend = viewModel::toggleVoiceAutoSend,
+                    onCycleBackgroundNotifyMode = {
+                        viewModel.cycleBackgroundNotifyMode()
+                        maybeRequestNotificationPermission()
+                    },
+                    onCycleVoiceLanguage = viewModel::cycleVoiceLanguage,
                     onClearActiveChat = viewModel::clearActiveChat,
                     onConfirmPendingVoice = viewModel::confirmPendingVoice,
                     onCancelPendingVoice = viewModel::cancelPendingVoice
@@ -81,13 +106,31 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        viewModel.reloadConfigAndAvatars()
-        viewModel.startNtfyStream()
+        viewModel.onAppForegrounded()
+        maybeRequestNotificationPermission()
     }
 
     override fun onStop() {
         super.onStop()
-        viewModel.stopNtfyStream()
+        viewModel.onAppBackgrounded()
+    }
+
+    private fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (notificationPermissionRequested) return
+        val uiState = viewModel.uiState.value
+        if (uiState.backgroundNotifyMode == BackgroundNotifyMode.OFF) return
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        notificationPermissionRequested = true
+        runCatching {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     private fun handleLaunchIntent(launchIntent: Intent?) {
@@ -109,13 +152,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchVoiceRecognizer() {
-        val activeBot = viewModel.uiState.value.activeBot
+        val uiState = viewModel.uiState.value
+        val activeBot = uiState.activeBot
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
             putExtra(RecognizerIntent.EXTRA_PROMPT, "Bicara ke ${activeBot.name}…")
+            when (uiState.voiceLanguage) {
+                VoiceLanguage.ID -> {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "id-ID")
+                }
+
+                VoiceLanguage.EN -> {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-US")
+                }
+
+                VoiceLanguage.AUTO -> Unit
+            }
         }
         try {
             voiceRecognizerLauncher.launch(intent)

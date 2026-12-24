@@ -8,21 +8,24 @@
       "name": "Cola",
       "host": "Local PC",
       "accentHex": "#38BDF8",
-      "webhookUrl": ""
+      "webhookUrl": "",
+      "webhookToken": ""
     },
     {
       "id": "betmen",
       "name": "Betmen",
       "host": "VPS Dev",
       "accentHex": "#FBBF24",
-      "webhookUrl": ""
+      "webhookUrl": "",
+      "webhookToken": ""
     },
     {
       "id": "cimol",
       "name": "Cimol",
       "host": "VPS Tencent",
       "accentHex": "#34D399",
-      "webhookUrl": ""
+      "webhookUrl": "",
+      "webhookToken": ""
     }
   ]
 }

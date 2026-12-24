@@ -47,7 +47,9 @@ import androidx.wear.compose.material.SwitchDefaults
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.ToggleChip
 import androidx.wear.compose.material.ToggleChipDefaults
+import dev.kueno.orcawear.model.BackgroundNotifyMode
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.VoiceLanguage
 import dev.kueno.orcawear.ui.theme.OrcaColors
 import dev.kueno.orcawear.ui.theme.parseHexColor
 
@@ -56,10 +58,15 @@ fun BotSwitcherSheet(
     bots: List<BotConfig>,
     activeBot: BotConfig,
     messageCounts: Map<String, Int>,
+    unreadCountsByBot: Map<String, Int>,
     voiceAutoSend: Boolean,
+    backgroundNotifyMode: BackgroundNotifyMode,
+    voiceLanguage: VoiceLanguage,
     avatarVersion: Int,
     onSelectBot: (String) -> Unit,
     onToggleVoiceAutoSend: () -> Unit,
+    onCycleBackgroundNotifyMode: () -> Unit,
+    onCycleVoiceLanguage: () -> Unit,
     onClearActiveChat: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -102,10 +109,12 @@ fun BotSwitcherSheet(
             items(items = bots, key = { it.id }) { bot ->
                 val isSelected = bot.id == activeBot.id
                 val count = messageCounts[bot.id] ?: 0
+                val unreadCount = unreadCountsByBot[bot.id] ?: 0
                 BotPickerRow(
                     bot = bot,
                     isSelected = isSelected,
                     messageCount = count,
+                    unreadCount = unreadCount,
                     avatarVersion = avatarVersion,
                     onClick = { onSelectBot(bot.id) }
                 )
@@ -164,6 +173,30 @@ fun BotSwitcherSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .border(1.dp, OrcaColors.BotBorder, RoundedCornerShape(24.dp))
+                )
+            }
+
+            item(key = "background_notify_mode") {
+                CycleSettingChip(
+                    label = "Notifikasi Background",
+                    valueLabel = when (backgroundNotifyMode) {
+                        BackgroundNotifyMode.SMART_WINDOW -> "Smart 15m"
+                        BackgroundNotifyMode.ALWAYS_ON -> "Always-On"
+                        BackgroundNotifyMode.OFF -> "Mati"
+                    },
+                    onClick = onCycleBackgroundNotifyMode
+                )
+            }
+
+            item(key = "voice_language") {
+                CycleSettingChip(
+                    label = "Bahasa Suara",
+                    valueLabel = when (voiceLanguage) {
+                        VoiceLanguage.AUTO -> "Auto"
+                        VoiceLanguage.ID -> "Indonesia"
+                        VoiceLanguage.EN -> "English"
+                    },
+                    onClick = onCycleVoiceLanguage
                 )
             }
 
@@ -235,10 +268,54 @@ fun BotSwitcherSheet(
 }
 
 @Composable
+private fun CycleSettingChip(
+    label: String,
+    valueLabel: String,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .background(OrcaColors.CardSurface)
+            .border(1.dp, OrcaColors.BotBorder, RoundedCornerShape(24.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                color = OrcaColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = valueLabel,
+                color = OrcaColors.TextSecondary,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        Icon(
+            painter = painterResource(id = R.drawable.ic_refresh),
+            contentDescription = "Ganti $label",
+            tint = OrcaColors.TextSecondary,
+            modifier = Modifier.size(14.dp)
+        )
+    }
+}
+
+@Composable
 private fun BotPickerRow(
     bot: BotConfig,
     isSelected: Boolean,
     messageCount: Int,
+    unreadCount: Int,
     avatarVersion: Int,
     onClick: () -> Unit
 ) {
@@ -289,6 +366,22 @@ private fun BotPickerRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            if (unreadCount > 0) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(OrcaColors.DefaultAccent)
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+                        color = OrcaColors.PureBlack,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier

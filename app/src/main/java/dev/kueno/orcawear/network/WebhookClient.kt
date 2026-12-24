@@ -55,14 +55,17 @@ class WebhookClient(
         return withContext(Dispatchers.IO) {
             try {
                 val requestBody = payloadJson.toRequestBody(JSON_MEDIA_TYPE)
-                val request = Request.Builder()
+                val requestBuilder = Request.Builder()
                     .url(url)
                     .post(requestBody)
                     .header("Content-Type", "application/json")
-                    .header("User-Agent", "orca-wear/1.0")
-                    .build()
+                    .header("User-Agent", "orca-wear/1.1")
 
-                httpClient.newCall(request).execute().use { response ->
+                if (bot.webhookToken.isNotBlank()) {
+                    requestBuilder.header("Authorization", "Bearer ${bot.webhookToken.trim()}")
+                }
+
+                httpClient.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.isSuccessful) {
                         WebhookResult.Success
                     } else {

@@ -9,6 +9,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -88,6 +89,54 @@ class WebhookClientTest {
             val result = client.sendMessage(bot = bot, via = "voice", text = "Status?")
             assertTrue(result is WebhookResult.Failure)
             assertEquals("HTTP 502", (result as WebhookResult.Failure).reason)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `includes Bearer authorization header when webhookToken is set`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+        server.start()
+        try {
+            val client = WebhookClient()
+            val bot = BotConfig(
+                id = "cola",
+                name = "Cola",
+                webhookUrl = server.url("/webhook/cola").toString(),
+                webhookToken = "  tok_secret_123  "
+            )
+
+            val result = client.sendMessage(bot = bot, via = "voice", text = "Halo")
+            assertEquals(WebhookResult.Success, result)
+
+            val recorded = server.takeRequest()
+            assertEquals("Bearer tok_secret_123", recorded.getHeader("Authorization"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `omits authorization header when webhookToken is blank`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+        server.start()
+        try {
+            val client = WebhookClient()
+            val bot = BotConfig(
+                id = "betmen",
+                name = "Betmen",
+                webhookUrl = server.url("/webhook/betmen").toString(),
+                webhookToken = "   "
+            )
+
+            val result = client.sendMessage(bot = bot, via = "keyboard", text = "Cek PR")
+            assertEquals(WebhookResult.Success, result)
+
+            val recorded = server.takeRequest()
+            assertNull(recorded.getHeader("Authorization"))
         } finally {
             server.shutdown()
         }

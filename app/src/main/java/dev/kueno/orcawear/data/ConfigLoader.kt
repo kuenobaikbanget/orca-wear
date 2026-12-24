@@ -118,7 +118,8 @@ object ConfigLoader {
                     name = bot.name.trim(),
                     host = bot.host.trim(),
                     accentHex = bot.accentHex.trim().ifBlank { "#38BDF8" },
-                    webhookUrl = bot.webhookUrl.trim()
+                    webhookUrl = bot.webhookUrl.trim(),
+                    webhookToken = bot.webhookToken.trim()
                 )
             }
         return decoded.copy(

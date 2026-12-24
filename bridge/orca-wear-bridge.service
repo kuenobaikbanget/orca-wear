@@ -1,0 +1,23 @@
+[Unit]
+Description=Orca Wear Bridge (watch webhook -> bot runner -> ntfy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orca
+Group=orca
+WorkingDirectory=/opt/orca-wear-bridge
+ExecStart=/usr/bin/python3 /opt/orca-wear-bridge/orca_wear_bridge.py --config /opt/orca-wear-bridge/bridge.config.json
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+# Hardening (adjust to your host)
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

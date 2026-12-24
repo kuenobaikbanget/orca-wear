@@ -12,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 class NtfyStreamTest {
 
@@ -26,6 +27,18 @@ class NtfyStreamTest {
         assertEquals(
             "https://ntfy.sh/orca-demo/json?since=24h",
             NtfyStreamParser.buildStreamUrl("https://ntfy.sh/", "/orca-demo/")
+        )
+    }
+
+    @Test
+    fun `builds stream url with custom since cursor`() {
+        assertEquals(
+            "https://ntfy.sh/orca-demo/json?since=1700000010",
+            NtfyStreamParser.buildStreamUrl("https://ntfy.sh", "orca-demo", since = "1700000010")
+        )
+        assertEquals(
+            "https://ntfy.sh/orca-demo/json?since=24h",
+            NtfyStreamParser.buildStreamUrl("https://ntfy.sh", "orca-demo", since = "  ")
         )
     }
 
@@ -88,6 +101,64 @@ class NtfyStreamTest {
             val recorded = server.takeRequest()
             assertEquals("/orca-watch/json?since=24h", recorded.path)
             assertEquals("Bearer tk_test_123", recorded.getHeader("Authorization"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `seeds first request from initial since cursor`() = runTest {
+        val ndjson = """{"id":"msg1","time":1700000010,"event":"message","topic":"orca-watch","title":"Cola","message":"Halo"}""" + "\n"
+
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(ndjson))
+        server.start()
+        try {
+            val client = NtfyStreamClient()
+            val baseUrl = server.url("/").toString().trimEnd('/')
+
+            val events = client.streamMessages(
+                ntfyBaseUrl = baseUrl,
+                ntfyTopic = "orca-watch",
+                initialSinceSec = 1700000005L
+            ).take(1).toList()
+
+            assertEquals(1, events.size)
+            val recorded = server.takeRequest()
+            assertEquals("/orca-watch/json?since=1700000005", recorded.path)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `reconnects with last received event time as since cursor`() = runTest {
+        val firstBody = """{"id":"msg1","time":1700000010,"event":"message","topic":"orca-watch","title":"Cola","message":"Satu"}""" + "\n"
+        val secondBody = """{"id":"msg2","time":1700000020,"event":"message","topic":"orca-watch","title":"Cola","message":"Dua"}""" + "\n"
+
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(firstBody))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(secondBody))
+        server.start()
+        try {
+            val client = NtfyStreamClient()
+            val baseUrl = server.url("/").toString().trimEnd('/')
+
+            val events = client.streamMessages(
+                ntfyBaseUrl = baseUrl,
+                ntfyTopic = "orca-watch"
+            ).take(2).toList()
+
+            assertEquals(2, events.size)
+            assertEquals("msg1", events[0].id)
+            assertEquals("msg2", events[1].id)
+
+            val firstRequest = server.takeRequest()
+            assertEquals("/orca-watch/json?since=24h", firstRequest.path)
+
+            val secondRequest = server.takeRequest(10, TimeUnit.SECONDS)
+            assertNotNull("expected a reconnect request", secondRequest)
+            assertEquals("/orca-watch/json?since=1700000010", secondRequest!!.path)
         } finally {
             server.shutdown()
         }

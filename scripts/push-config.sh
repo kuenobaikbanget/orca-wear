@@ -29,6 +29,23 @@ echo "Ensuring remote directories exist on watch..."
 pushed_any=0
 
 if [[ -f "${CONFIG_FILE}" ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 -m json.tool "${CONFIG_FILE}" >/dev/null 2>&1; then
+      echo "Error: ${CONFIG_FILE} is NOT valid JSON — refusing to push a broken config." >&2
+      echo "Fix it first, e.g.: python3 -m json.tool ${CONFIG_FILE}" >&2
+      exit 1
+    fi
+    echo "Config JSON syntax OK."
+  elif command -v jq >/dev/null 2>&1; then
+    if ! jq empty "${CONFIG_FILE}" >/dev/null 2>&1; then
+      echo "Error: ${CONFIG_FILE} is NOT valid JSON — refusing to push a broken config." >&2
+      echo "Fix it first, e.g.: jq empty ${CONFIG_FILE}" >&2
+      exit 1
+    fi
+    echo "Config JSON syntax OK."
+  else
+    echo "Warning: neither python3 nor jq found — skipping JSON validation for ${CONFIG_FILE}." >&2
+  fi
   echo "Pushing config: ${CONFIG_FILE} -> ${REMOTE_FILES_DIR}/bots.local.json"
   "${ADB_BIN}" "${ADB_ARGS[@]}" push "${CONFIG_FILE}" "${REMOTE_FILES_DIR}/bots.local.json"
   pushed_any=1

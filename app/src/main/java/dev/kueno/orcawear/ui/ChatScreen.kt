@@ -73,6 +73,8 @@ fun OrcaWearApp(
     onQuickReply: (String) -> Unit,
     onRetryMessage: (String) -> Unit,
     onToggleVoiceAutoSend: () -> Unit,
+    onCycleBackgroundNotifyMode: () -> Unit,
+    onCycleVoiceLanguage: () -> Unit,
     onClearActiveChat: () -> Unit,
     onConfirmPendingVoice: () -> Unit,
     onCancelPendingVoice: () -> Unit
@@ -96,10 +98,15 @@ fun OrcaWearApp(
                     bots = state.config.bots,
                     activeBot = state.activeBot,
                     messageCounts = state.messageCounts,
+                    unreadCountsByBot = state.unreadCountsByBot,
                     voiceAutoSend = state.voiceAutoSend,
+                    backgroundNotifyMode = state.backgroundNotifyMode,
+                    voiceLanguage = state.voiceLanguage,
                     avatarVersion = state.avatarVersion,
                     onSelectBot = onSelectBot,
                     onToggleVoiceAutoSend = onToggleVoiceAutoSend,
+                    onCycleBackgroundNotifyMode = onCycleBackgroundNotifyMode,
+                    onCycleVoiceLanguage = onCycleVoiceLanguage,
                     onClearActiveChat = onClearActiveChat,
                     onDismiss = onDismissSheet
                 )
@@ -141,7 +148,8 @@ private fun ChatThreadScreen(
     val focusRequester = remember { FocusRequester() }
 
     val hasOverlay = state.activeSheet != ActiveSheet.NONE || state.pendingVoiceConfirmText != null
-    val showFeed = state.messages.isNotEmpty() || state.isSending
+    val showThinking = state.isSending || state.isAwaitingReply
+    val showFeed = state.messages.isNotEmpty() || showThinking
 
     LaunchedEffect(hasOverlay, showFeed) {
         if (!hasOverlay && showFeed) {
@@ -149,8 +157,8 @@ private fun ChatThreadScreen(
         }
     }
 
-    LaunchedEffect(state.activeBotId, state.messages.size, state.isSending) {
-        val totalItems = state.messages.size + (if (state.isSending) 1 else 0)
+    LaunchedEffect(state.activeBotId, state.messages.size, showThinking) {
+        val totalItems = state.messages.size + (if (showThinking) 1 else 0)
         if (totalItems > 0) {
             listState.animateScrollToItem(index = totalItems - 1)
         }
@@ -175,7 +183,7 @@ private fun ChatThreadScreen(
             .background(OrcaColors.PureBlack)
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            if (state.messages.isEmpty() && !state.isSending) {
+            if (state.messages.isEmpty() && !showThinking) {
                 EmptyBotThreadState(
                     bot = state.activeBot,
                     avatarVersion = state.avatarVersion,
@@ -217,7 +225,7 @@ private fun ChatThreadScreen(
                         }
                     }
 
-                    if (state.isSending) {
+                    if (showThinking) {
                         item(key = "thinking_indicator") {
                             ThinkingIndicatorBubble(
                                 bot = state.activeBot,
@@ -249,6 +257,7 @@ private fun ChatThreadScreen(
                     bot = state.activeBot,
                     avatarVersion = state.avatarVersion,
                     ntfyState = state.ntfyState,
+                    hasUnreadOthers = state.hasUnreadOtherBots,
                     onClick = onOpenBotSwitcher
                 )
             }
@@ -284,6 +293,7 @@ private fun BotSwitcherPill(
     bot: BotConfig,
     avatarVersion: Int,
     ntfyState: NtfyConnectionState,
+    hasUnreadOthers: Boolean,
     onClick: () -> Unit
 ) {
     Row(
@@ -316,6 +326,14 @@ private fun BotSwitcherPill(
                     .size(5.dp)
                     .clip(CircleShape)
                     .background(OrcaColors.LiveGreen)
+            )
+        }
+        if (hasUnreadOthers) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(OrcaColors.DefaultAccent)
             )
         }
         Icon(
@@ -429,7 +447,11 @@ private fun UserBubble(
                             modifier = Modifier.size(11.dp)
                         )
                         Text(
-                            text = "Gagal • Ketuk coba lagi",
+                            text = if (message.errorReason != null) {
+                                "Gagal (${message.errorReason}) • Ketuk coba lagi"
+                            } else {
+                                "Gagal • Ketuk coba lagi"
+                            },
                             color = OrcaColors.ErrorRed,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Medium
