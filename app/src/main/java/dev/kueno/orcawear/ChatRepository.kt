@@ -20,6 +20,8 @@ import dev.kueno.orcawear.network.NtfyStreamParser
 import dev.kueno.orcawear.network.WebhookClient
 import dev.kueno.orcawear.network.WebhookResult
 import dev.kueno.orcawear.tile.OrcaWearTileService
+import dev.kueno.orcawear.tile.TileResourcesVersion
+import dev.kueno.orcawear.ui.AvatarRepository
 import dev.kueno.orcawear.ui.HapticCue
 import dev.kueno.orcawear.ui.HapticFeedbackHelper
 import kotlinx.coroutines.CoroutineScope
@@ -71,6 +73,7 @@ class ChatRepository(private val application: Application) {
     // skip the disk read + state update when nothing changed. Declared before
     // _state because loadInitialState() assigns it during _state initialization.
     private var configFingerprint: String = ConfigLoader.configFingerprint(null)
+    private var avatarDirFingerprint: String = TileResourcesVersion.avatarDirFingerprint(null)
 
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<ChatRepositoryState> = _state.asStateFlow()
@@ -95,6 +98,7 @@ class ChatRepository(private val application: Application) {
     private fun loadInitialState(): ChatRepositoryState {
         val loaded = ConfigLoader.load(application)
         configFingerprint = ConfigLoader.configFingerprint(ConfigLoader.externalConfigFile(application))
+        avatarDirFingerprint = TileResourcesVersion.avatarDirFingerprint(AvatarRepository.avatarsDir(application))
         val settings = store.getSettings()
         val resolvedBotId = resolveBotId(loaded.config, settings.activeBotId)
         return ChatRepositoryState(
@@ -139,30 +143,45 @@ class ChatRepository(private val application: Application) {
 
     fun reloadConfig() {
         scope.launch {
-            val fingerprint = ConfigLoader.configFingerprint(ConfigLoader.externalConfigFile(application))
-            if (fingerprint == configFingerprint) {
+            val configFp = ConfigLoader.configFingerprint(ConfigLoader.externalConfigFile(application))
+            val avatarFp = TileResourcesVersion.avatarDirFingerprint(AvatarRepository.avatarsDir(application))
+            val configFileChanged = configFp != configFingerprint
+            val avatarsChanged = avatarFp != avatarDirFingerprint
+            if (!configFileChanged && !avatarsChanged) {
                 // Nothing pushed since the last load — skip disk read + state update.
                 return@launch
             }
-            configFingerprint = fingerprint
-            val loaded = ConfigLoader.load(application)
-            val current = _state.value
-            val resolvedBotId = resolveBotId(loaded.config, current.activeBotId)
-            val configChanged = loaded.config != current.config
-            _state.update { state ->
-                state.copy(
-                    config = loaded.config,
-                    configSource = loaded.source,
-                    activeBotId = resolvedBotId,
-                    messages = store.getMessages(resolvedBotId),
-                    messageCounts = store.getMessageCounts(loaded.config.bots.map { it.id })
-                )
+            configFingerprint = configFp
+            avatarDirFingerprint = avatarFp
+            if (configFileChanged) {
+                val loaded = ConfigLoader.load(application)
+                val current = _state.value
+                val resolvedBotId = resolveBotId(loaded.config, current.activeBotId)
+                val configChanged = loaded.config != current.config
+                _state.update { state ->
+                    state.copy(
+                        config = loaded.config,
+                        configSource = loaded.source,
+                        activeBotId = resolvedBotId,
+                        messages = store.getMessages(resolvedBotId),
+                        messageCounts = store.getMessageCounts(loaded.config.bots.map { it.id })
+                    )
+                }
+                if (configChanged) {
+                    runCatching {
+                        TileService.getUpdater(application).requestUpdate(OrcaWearTileService::class.java)
+                    }
+                    restartStreamIfActive()
+                }
             }
-            if (configChanged) {
+            if (avatarsChanged) {
+                // push-config.sh pushed new/updated avatar PNGs (independent of
+                // bots.local.json) — ask Wear OS to refresh the Tile so its
+                // fingerprinted resourcesVersion picks up the new avatars. The
+                // running app UI picks them up via avatarVersion revalidation.
                 runCatching {
                     TileService.getUpdater(application).requestUpdate(OrcaWearTileService::class.java)
                 }
-                restartStreamIfActive()
             }
         }
     }

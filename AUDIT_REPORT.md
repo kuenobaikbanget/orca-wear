@@ -218,3 +218,45 @@ all `dev.kueno.orcawear.model.**` classes + `$$serializer`s + Companions,
 
 Bridge: `python3 -m unittest discover -s bridge -v` → **45 tests, OK**.
 `bash -n scripts/push-config.sh` → **OK**.
+
+---
+
+## 5. Addendum — Tile bot avatars (circular profile photos)
+
+The Wear OS Tile (`OrcaWearTileService.kt`) now shows a **22dp circular bot avatar**
+in each pill instead of the old 9dp accent dot:
+
+- **Uniform pre-rendered inline images** (`tile/TileAvatarRenderer.kt`): every avatar —
+  runtime override PNG (`<externalFilesDir>/avatars/<botId>.png`, same path as
+  `AvatarRepository`), bundled drawable (`AvatarRepository.bundledDrawableFor`), or
+  the initial-badge fallback (accent-tinted circle + bold first letter, matching the
+  main app's `BotAvatar`) — is rendered to a crisp anti-aliased **64×64 circular
+  bitmap** with a ~1dp accent ring at 60% alpha baked in, composited onto the pill
+  surface color (`0xFF141417`, shared constant so they cannot drift). Passed via
+  `ResourceBuilders.InlineImageResource` with `IMAGE_FORMAT_RGB_565`
+  (64×64×2 = **8 KB per bot**, Binder-safe, Wear OS 3–5 compatible; API verified
+  against the Protolayout 1.2.1 AAR: `addIdToImageMapping`,
+  `InlineImageResource.Builder.setData/WidthPx/HeightPx/Format`,
+  `Image.Builder.setResourceId/setWidth/setHeight/setContentScaleMode` with
+  `DpProp implements ImageDimension`). Baking the circle into pixels makes rendering
+  identical across Wear OS versions, independent of renderer-side clipping.
+- **Dynamic `resourcesVersion`** (`tile/TileResourcesVersion.kt`, pure JVM): a
+  deterministic fingerprint of the top-3 bot ids + each bot's runtime avatar file
+  (`exists`/`lastModified`/`length`) + bundled drawable presence, used in both
+  `Tile.Builder().setResourcesVersion()` and `Resources.Builder().setVersion()` —
+  Wear OS re-fetches resources whenever it changes.
+- **Auto-refresh on avatar push**: `ChatRepository.reloadConfig()` now also checks a
+  lightweight avatar-directory fingerprint (file name + mtime + length per file), so
+  running `./scripts/push-config.sh` with new avatars triggers
+  `TileService.getUpdater(...).requestUpdate(...)` when the app opens — even when
+  `bots.local.json` did not change. Per-bot render failures are isolated with
+  `runCatching` so one bad PNG cannot break the whole resources response.
+- **Layout balance**: pill height 36→38dp (corner radius 19dp), horizontal padding
+  12→10dp, avatar-to-name spacer 8dp, inter-pill spacer 7→6dp — total column height
+  grows only ~4dp, staying clear of the 466×466 round-screen edges.
+- **Tests**: 9 new unit tests in `TileResourcesVersionTest` (version stable when
+  unchanged; changes on avatar add/modify/delete, bundled-presence change and bot-id
+  change; `AvatarFileFingerprint.of` state capture; avatar-dir fingerprint
+  stable/add/modify/revert + subdirectory filtering). Total **44/44 passing**;
+  `testDebugUnitTest assembleDebug assembleRelease --rerun-tasks` BUILD SUCCESSFUL
+  with zero warnings; release APK 2,678,564 B (2.55 MiB).

@@ -1,6 +1,5 @@
 package dev.kueno.orcawear.tile
 
-import android.graphics.Color as AndroidColor
 import androidx.wear.protolayout.ActionBuilders
 import androidx.wear.protolayout.ColorBuilders.argb
 import androidx.wear.protolayout.DimensionBuilders.dp
@@ -19,16 +18,15 @@ import com.google.common.util.concurrent.ListenableFuture
 import dev.kueno.orcawear.MainActivity
 import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.ui.AvatarRepository
 
 class OrcaWearTileService : TileService() {
 
     override fun onTileRequest(
         requestParams: RequestBuilders.TileRequest
     ): ListenableFuture<TileBuilders.Tile> {
-        val loaded = ConfigLoader.load(applicationContext)
-        val bots = loaded.config.bots.take(3).ifEmpty {
-            ConfigLoader.defaultFallbackConfig.bots.take(3)
-        }
+        val bots = loadTileBots()
+        val resourcesVersion = computeResourcesVersion(bots)
 
         val rootLayout = buildTileLayout(bots)
         val timeline = TimelineBuilders.Timeline.Builder()
@@ -44,7 +42,7 @@ class OrcaWearTileService : TileService() {
             .build()
 
         val tile = TileBuilders.Tile.Builder()
-            .setResourcesVersion(RESOURCES_VERSION)
+            .setResourcesVersion(resourcesVersion)
             .setTileTimeline(timeline)
             .build()
 
@@ -54,10 +52,61 @@ class OrcaWearTileService : TileService() {
     override fun onTileResourcesRequest(
         requestParams: RequestBuilders.ResourcesRequest
     ): ListenableFuture<ResourceBuilders.Resources> {
-        val resources = ResourceBuilders.Resources.Builder()
-            .setVersion(RESOURCES_VERSION)
-            .build()
-        return Futures.immediateFuture(resources)
+        val bots = loadTileBots()
+        val resourcesVersion = computeResourcesVersion(bots)
+
+        val resourcesBuilder = ResourceBuilders.Resources.Builder()
+            .setVersion(resourcesVersion)
+        bots.forEach { bot ->
+            // Every bot gets an inline image: circular photo (runtime PNG or bundled
+            // drawable) or a circular initial badge fallback — all pre-rendered at
+            // 64×64 RGB_565 (8 KB per bot, Binder-safe). A render failure for one
+            // bot must not break the whole resources response.
+            runCatching {
+                val avatar = TileAvatarRenderer.renderAvatar(applicationContext, bot)
+                val inlineImage = ResourceBuilders.InlineImageResource.Builder()
+                    .setData(TileAvatarRenderer.toRgb565Bytes(avatar))
+                    .setWidthPx(TileAvatarRenderer.AVATAR_PX)
+                    .setHeightPx(TileAvatarRenderer.AVATAR_PX)
+                    .setFormat(ResourceBuilders.IMAGE_FORMAT_RGB_565)
+                    .build()
+                resourcesBuilder.addIdToImageMapping(
+                    TileAvatarRenderer.avatarResourceId(bot.id),
+                    ResourceBuilders.ImageResource.Builder()
+                        .setInlineResource(inlineImage)
+                        .build()
+                )
+            }
+        }
+        return Futures.immediateFuture(resourcesBuilder.build())
+    }
+
+    private fun loadTileBots(): List<BotConfig> {
+        val loaded = ConfigLoader.load(applicationContext)
+        return loaded.config.bots.take(3).ifEmpty {
+            ConfigLoader.defaultFallbackConfig.bots.take(3)
+        }
+    }
+
+    /**
+     * Dynamic resourcesVersion: fingerprints the shown bot ids + each bot's runtime
+     * avatar file (exists/lastModified/length) + bundled drawable presence, so Wear
+     * OS re-fetches Tile resources whenever a new avatar PNG is pushed.
+     */
+    private fun computeResourcesVersion(bots: List<BotConfig>): String {
+        val avatarFiles = bots.associate { bot ->
+            bot.id.lowercase() to AvatarFileFingerprint.of(
+                AvatarRepository.avatarFile(applicationContext, bot.id)
+            )
+        }
+        val bundledIds = bots.mapNotNull { bot ->
+            AvatarRepository.bundledDrawableFor(bot.id)?.let { bot.id.lowercase() }
+        }.toSet()
+        return TileResourcesVersion.compute(
+            botIds = bots.map { it.id },
+            avatarFiles = avatarFiles,
+            bundledAvatarIds = bundledIds
+        )
     }
 
     private fun buildTileLayout(bots: List<BotConfig>): LayoutElementBuilders.LayoutElement {
@@ -90,7 +139,7 @@ class OrcaWearTileService : TileService() {
             if (index < bots.lastIndex) {
                 columnBuilder.addContent(
                     LayoutElementBuilders.Spacer.Builder()
-                        .setHeight(dp(7f))
+                        .setHeight(dp(6f))
                         .build()
                 )
             }
@@ -123,8 +172,6 @@ class OrcaWearTileService : TileService() {
         bot: BotConfig,
         width: androidx.wear.protolayout.DimensionBuilders.DpProp
     ): LayoutElementBuilders.LayoutElement {
-        val accentArgb = parseArgbColor(bot.accentHex, 0xFF38BDF8.toInt())
-
         val launchAction = ActionBuilders.LaunchAction.Builder()
             .setAndroidActivity(
                 ActionBuilders.AndroidActivity.Builder()
@@ -146,23 +193,13 @@ class OrcaWearTileService : TileService() {
             )
             .build()
 
-        val accentDot = LayoutElementBuilders.Box.Builder()
-            .setWidth(dp(9f))
-            .setHeight(dp(9f))
-            .setModifiers(
-                ModifiersBuilders.Modifiers.Builder()
-                    .setBackground(
-                        ModifiersBuilders.Background.Builder()
-                            .setColor(argb(accentArgb))
-                            .setCorner(
-                                ModifiersBuilders.Corner.Builder()
-                                    .setRadius(dp(5f))
-                                    .build()
-                            )
-                            .build()
-                    )
-                    .build()
-            )
+        // 22dp circular bot avatar (photo or initial badge), pre-rendered with the
+        // circular clip + accent ring baked into the inline image pixels.
+        val avatarImage = LayoutElementBuilders.Image.Builder()
+            .setResourceId(TileAvatarRenderer.avatarResourceId(bot.id))
+            .setWidth(dp(TileAvatarRenderer.AVATAR_DP))
+            .setHeight(dp(TileAvatarRenderer.AVATAR_DP))
+            .setContentScaleMode(LayoutElementBuilders.CONTENT_SCALE_MODE_CROP)
             .build()
 
         val nameText = LayoutElementBuilders.Text.Builder()
@@ -182,10 +219,10 @@ class OrcaWearTileService : TileService() {
             .setWidth(expand())
             .setHeight(wrap())
             .setVerticalAlignment(LayoutElementBuilders.VERTICAL_ALIGN_CENTER)
-            .addContent(accentDot)
+            .addContent(avatarImage)
             .addContent(
                 LayoutElementBuilders.Spacer.Builder()
-                    .setWidth(dp(9f))
+                    .setWidth(dp(8f))
                     .build()
             )
             .addContent(nameText)
@@ -229,16 +266,16 @@ class OrcaWearTileService : TileService() {
 
         return LayoutElementBuilders.Box.Builder()
             .setWidth(width)
-            .setHeight(dp(36f))
+            .setHeight(dp(38f))
             .setVerticalAlignment(LayoutElementBuilders.VERTICAL_ALIGN_CENTER)
             .setModifiers(
                 ModifiersBuilders.Modifiers.Builder()
                     .setBackground(
                         ModifiersBuilders.Background.Builder()
-                            .setColor(argb(0xFF141417.toInt()))
+                            .setColor(argb(TileAvatarRenderer.PILL_SURFACE_ARG))
                             .setCorner(
                                 ModifiersBuilders.Corner.Builder()
-                                    .setRadius(dp(18f))
+                                    .setRadius(dp(19f))
                                     .build()
                             )
                             .build()
@@ -251,8 +288,8 @@ class OrcaWearTileService : TileService() {
                     )
                     .setPadding(
                         ModifiersBuilders.Padding.Builder()
-                            .setStart(dp(12f))
-                            .setEnd(dp(12f))
+                            .setStart(dp(10f))
+                            .setEnd(dp(10f))
                             .build()
                     )
                     .setClickable(
@@ -270,13 +307,5 @@ class OrcaWearTileService : TileService() {
             )
             .addContent(rowBuilder.build())
             .build()
-    }
-
-    private fun parseArgbColor(hex: String, fallback: Int): Int {
-        return runCatching { AndroidColor.parseColor(hex.trim()) }.getOrDefault(fallback)
-    }
-
-    companion object {
-        private const val RESOURCES_VERSION = "1"
     }
 }

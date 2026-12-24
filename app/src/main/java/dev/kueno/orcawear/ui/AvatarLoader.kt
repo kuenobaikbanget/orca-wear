@@ -45,9 +45,14 @@ object AvatarRepository {
     // asynchronous load, so stale bitmaps are never served for long.
     private val cache = ConcurrentHashMap<String, CachedAvatar>()
 
-    private fun avatarFile(context: Context, botId: String): File? {
+    /** Directory holding runtime avatar override PNGs (shared with the Tile renderer). */
+    internal fun avatarsDir(context: Context): File? {
         val externalDir = context.getExternalFilesDir(null) ?: return null
-        return File(File(externalDir, "avatars"), "${botId.lowercase()}.png")
+        return File(externalDir, "avatars")
+    }
+
+    internal fun avatarFile(context: Context, botId: String): File? {
+        return avatarsDir(context)?.let { File(it, "${botId.lowercase()}.png") }
     }
 
     /**
