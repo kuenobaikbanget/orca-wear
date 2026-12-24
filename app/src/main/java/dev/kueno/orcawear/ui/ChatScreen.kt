@@ -53,8 +53,6 @@ import androidx.wear.compose.material.Scaffold
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import androidx.wear.compose.material.TimeTextDefaults
-import androidx.wear.compose.material.Vignette
-import androidx.wear.compose.material.VignettePosition
 import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.MessageSender
@@ -143,10 +141,11 @@ private fun ChatThreadScreen(
     val focusRequester = remember { FocusRequester() }
 
     val hasOverlay = state.activeSheet != ActiveSheet.NONE || state.pendingVoiceConfirmText != null
+    val showFeed = state.messages.isNotEmpty() || state.isSending
 
-    LaunchedEffect(hasOverlay) {
-        if (!hasOverlay) {
-            focusRequester.requestFocus()
+    LaunchedEffect(hasOverlay, showFeed) {
+        if (!hasOverlay && showFeed) {
+            runCatching { focusRequester.requestFocus() }
         }
     }
 
@@ -166,7 +165,6 @@ private fun ChatThreadScreen(
                 )
             )
         },
-        vignette = { Vignette(vignettePosition = VignettePosition.TopAndBottom) },
         positionIndicator = {
             if (state.messages.isNotEmpty()) {
                 PositionIndicator(scalingLazyListState = listState)
@@ -269,7 +267,7 @@ private fun ChatThreadScreen(
                             )
                         )
                     )
-                    .padding(top = 12.dp, bottom = 14.dp, start = 18.dp, end = 18.dp)
+                    .padding(top = 12.dp, bottom = 20.dp, start = 20.dp, end = 20.dp)
             ) {
                 BottomVoiceActionDock(
                     onLaunchVoice = onLaunchVoice,

@@ -68,7 +68,7 @@ fun BotSwitcherSheet(
     var armedClear by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
+        runCatching { focusRequester.requestFocus() }
     }
 
     Scaffold(
