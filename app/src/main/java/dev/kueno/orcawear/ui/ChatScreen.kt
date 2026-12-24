@@ -43,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +57,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.SwipeToDismissValue
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.ScalingLazyListAnchorType
 import androidx.wear.compose.foundation.lazy.items
@@ -78,12 +80,36 @@ import dev.kueno.orcawear.network.NtfyConnectionState
 import dev.kueno.orcawear.ui.theme.OrcaColors
 import dev.kueno.orcawear.ui.theme.parseHexColor
 
-private enum class SwipeLayer {
+internal enum class SwipeLayer {
     CHAT,
     VOICE_CONFIRM,
     KEYBOARD,
     BOT_SWITCHER
 }
+
+/**
+ * Pure layer resolution for [OrcaWearApp], extracted so the priority order
+ * (voice confirm > keyboard > bot switcher > chat) is unit-testable.
+ */
+internal fun resolveSwipeLayer(
+    pendingVoiceConfirmText: String?,
+    activeSheet: ActiveSheet
+): SwipeLayer = when {
+    pendingVoiceConfirmText != null -> SwipeLayer.VOICE_CONFIRM
+    activeSheet == ActiveSheet.KEYBOARD_INPUT -> SwipeLayer.KEYBOARD
+    activeSheet == ActiveSheet.BOT_SWITCHER -> SwipeLayer.BOT_SWITCHER
+    else -> SwipeLayer.CHAT
+}
+
+/**
+ * Index of the newest item in the chat thread list: the last message, or the
+ * thinking indicator when it is showing. Used as the initial
+ * ScalingLazyListState position so a remounted thread opens already parked at
+ * the bottom instead of flashing the top before auto-scrolling down. Pure for
+ * unit tests.
+ */
+internal fun initialThreadBottomIndex(messageCount: Int, showThinking: Boolean): Int =
+    (messageCount + (if (showThinking) 1 else 0) - 1).coerceAtLeast(0)
 
 // Hoisted immutable drawing objects: allocating these per recomposition would churn
 // the compiler/runtime for no benefit.
@@ -138,12 +164,7 @@ fun OrcaWearApp(
     onCancelPendingVoice: () -> Unit,
     onExitApp: () -> Unit
 ) {
-    val layer = when {
-        state.pendingVoiceConfirmText != null -> SwipeLayer.VOICE_CONFIRM
-        state.activeSheet == ActiveSheet.KEYBOARD_INPUT -> SwipeLayer.KEYBOARD
-        state.activeSheet == ActiveSheet.BOT_SWITCHER -> SwipeLayer.BOT_SWITCHER
-        else -> SwipeLayer.CHAT
-    }
+    val layer = resolveSwipeLayer(state.pendingVoiceConfirmText, state.activeSheet)
 
     // Fullscreen attachment image viewer, hoisted here so the Back button and
     // swipe-back dismiss the viewer before any per-layer navigation happens.
@@ -183,10 +204,26 @@ fun OrcaWearApp(
         // Keyed by the active layer so every transition gets a fresh
         // SwipeToDismissBoxState that starts cleanly at Default.
         key(layer) {
+            val swipeState = rememberSwipeToDismissBoxState()
+            val currentOnNavigateBack by rememberUpdatedState(onNavigateBack)
+
+            // State-driven dismissal instead of the SwipeToDismissBox(onDismissed = ...)
+            // overload: that overload snapTo(Default)s BEFORE invoking the callback,
+            // flashing the dismissed screen full-screen for 1-2 frames while the layer
+            // update is still flowing through the ViewModel. Here the state simply
+            // stays at Dismissed — foreground parked off-screen, revealed background
+            // steady — until key(layer) remounts the next layer with a fresh state
+            // already at Default. The effect fires once per currentValue change, so
+            // the callback runs at most once per completed swipe.
+            LaunchedEffect(swipeState.currentValue) {
+                if (swipeState.currentValue == SwipeToDismissValue.Dismissed) {
+                    currentOnNavigateBack()
+                }
+            }
+
             SwipeToDismissBox(
-                onDismissed = onNavigateBack,
+                state = swipeState,
                 modifier = Modifier.fillMaxSize(),
-                state = rememberSwipeToDismissBoxState(),
                 hasBackground = true
             ) { isBackground ->
                 when (layer) {
@@ -317,7 +354,17 @@ private fun ChatThreadScreen(
     onRetryMessage: (String) -> Unit,
     onOpenImage: (String, String?) -> Unit
 ) {
-    val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
+    val showThinking = state.isSending || state.isAwaitingReply
+
+    // Park the list on the newest item from the very first frame: remounting the
+    // thread (returning from the bot switcher / keyboard / voice-confirm layers)
+    // used to start at index 0 and visibly animate down to the bottom.
+    val listState = rememberScalingLazyListState(
+        initialCenterItemIndex = initialThreadBottomIndex(
+            messageCount = state.messages.size,
+            showThinking = showThinking
+        )
+    )
     val focusRequester = remember { FocusRequester() }
     val animationsEnabled = rememberAnimationsEnabled()
 
@@ -334,7 +381,6 @@ private fun ChatThreadScreen(
     }
 
     val hasOverlay = state.activeSheet != ActiveSheet.NONE || state.pendingVoiceConfirmText != null
-    val showThinking = state.isSending || state.isAwaitingReply
     val showFeed = state.messages.isNotEmpty() || showThinking
 
     // Lag the thinking-indicator removal so its exit animation can play; the single
@@ -367,9 +413,16 @@ private fun ChatThreadScreen(
         }
     }
 
+    // Auto-scroll only when the thread actually changes after mount (new message,
+    // thinking indicator toggles, bot switch). The first pass is skipped because
+    // the list state already starts at the bottom index above — running it would
+    // animate from the top on every remount.
+    var isInitialScrollPass by remember { mutableStateOf(true) }
     LaunchedEffect(state.activeBotId, state.messages.size, showThinking) {
         val totalItems = state.messages.size + (if (showThinking) 1 else 0)
-        if (totalItems > 0) {
+        if (isInitialScrollPass) {
+            isInitialScrollPass = false
+        } else if (totalItems > 0) {
             listState.animateScrollToItem(index = totalItems - 1)
         }
     }
