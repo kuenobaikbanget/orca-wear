@@ -21,12 +21,18 @@ import dev.kueno.orcawear.model.VoiceLanguage
 import dev.kueno.orcawear.model.BackgroundNotifyMode
 import dev.kueno.orcawear.ui.ActiveSheet
 import dev.kueno.orcawear.ui.ChatViewModel
+import dev.kueno.orcawear.ui.HapticCue
+import dev.kueno.orcawear.ui.HapticFeedbackHelper
 import dev.kueno.orcawear.ui.OrcaWearApp
+import dev.kueno.orcawear.ui.WatchTtsHelper
 import dev.kueno.orcawear.ui.theme.OrcaWearTheme
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: ChatViewModel by viewModels()
+
+    private lateinit var ttsHelper: WatchTtsHelper
+    private lateinit var haptics: HapticFeedbackHelper
 
     private var notificationPermissionRequested = false
 
@@ -81,6 +87,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        ttsHelper = WatchTtsHelper(this)
+        haptics = HapticFeedbackHelper(this)
+
         // Restore the locked target bot ids if Wear OS recreated this Activity
         // while the system voice/keyboard input was open, so the pending result
         // is still dispatched to the bot that was active when the user tapped.
@@ -93,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsState()
+            val speakingMessageId by ttsHelper.speakingMessageId.collectAsState()
             OrcaWearTheme {
                 OrcaWearApp(
                     state = uiState,
@@ -101,7 +111,10 @@ class MainActivity : ComponentActivity() {
                     onOpenBotSwitcher = { viewModel.openSheet(ActiveSheet.BOT_SWITCHER) },
                     onOpenKeyboardSheet = { viewModel.openSheet(ActiveSheet.KEYBOARD_INPUT) },
                     onDismissSheet = viewModel::dismissSheet,
-                    onSelectBot = { botId -> viewModel.selectBot(botId) },
+                    onSelectBot = { botId ->
+                        ttsHelper.stop()
+                        viewModel.selectBot(botId)
+                    },
                     onQuickReply = { text -> viewModel.sendMessage(text = text, via = "keyboard") },
                     onRetryMessage = viewModel::retryMessage,
                     onToggleVoiceAutoSend = viewModel::toggleVoiceAutoSend,
@@ -113,7 +126,16 @@ class MainActivity : ComponentActivity() {
                     onClearActiveChat = viewModel::clearActiveChat,
                     onConfirmPendingVoice = viewModel::confirmPendingVoice,
                     onCancelPendingVoice = viewModel::cancelPendingVoice,
-                    onExitApp = ::finish
+                    onExitApp = ::finish,
+                    speakingMessageId = speakingMessageId,
+                    onToggleSpeak = { messageId, rawText ->
+                        haptics.play(HapticCue.TAP)
+                        ttsHelper.toggleSpeak(
+                            messageId,
+                            rawText,
+                            viewModel.uiState.value.voiceLanguage
+                        )
+                    }
                 )
             }
         }
@@ -133,7 +155,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        ttsHelper.stop()
         viewModel.onAppBackgrounded()
+    }
+
+    override fun onDestroy() {
+        ttsHelper.shutdown()
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -167,6 +195,7 @@ class MainActivity : ComponentActivity() {
 
         val requestedBotId = launchIntent.getStringExtra(EXTRA_BOT_ID)
         if (!requestedBotId.isNullOrBlank()) {
+            ttsHelper.stop()
             viewModel.selectBot(requestedBotId, closeSheet = true)
             launchIntent.removeExtra(EXTRA_BOT_ID)
         }
