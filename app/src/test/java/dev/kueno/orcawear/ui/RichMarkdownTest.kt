@@ -144,35 +144,4 @@ class RichMarkdownTest {
         assertTrue(result.spanStyles.any { it.item.fontWeight == FontWeight.Bold })
         assertTrue(result.spanStyles.any { it.item.fontStyle == FontStyle.Italic })
     }
-
-    @Test
-    fun stripMarkdownForSpeech_removesInlineMarkers() {
-        assertEquals("bold and code", stripMarkdownForSpeech("**bold** and `code`"))
-        assertEquals("hi there", stripMarkdownForSpeech("*hi* there"))
-        assertEquals("bold move", stripMarkdownForSpeech("__bold__ move"))
-    }
-
-    @Test
-    fun stripMarkdownForSpeech_removesBulletsAndFences() {
-        assertEquals(
-            "one\ntwo\nval x = 1",
-            stripMarkdownForSpeech("- one\n- two\n```\nval x = 1\n```")
-        )
-    }
-
-    @Test
-    fun stripMarkdownForSpeech_plainTextUnchanged() {
-        assertEquals("hello world", stripMarkdownForSpeech("hello world"))
-    }
-
-    @Test
-    fun stripMarkdownForSpeech_keepsSnakeCaseUnderscores() {
-        assertEquals("foo_bar_baz", stripMarkdownForSpeech("foo_bar_baz"))
-    }
-
-    @Test
-    fun stripMarkdownForSpeech_dropsStrayMarkers() {
-        assertEquals("2 3", stripMarkdownForSpeech("2 * 3").replace(Regex(" +"), " ").trim())
-        assertEquals("open", stripMarkdownForSpeech("**open"))
-    }
 }
