@@ -8,10 +8,12 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -99,6 +101,7 @@ def make_config(ntfy_port, **overrides):
         "ntfy_base_url": "http://127.0.0.1:%d" % ntfy_port,
         "ntfy_topic": "test-topic",
         "ntfy_token": "",
+        "chunk_delay_sec": 0,
         "bots": {
             "cola": {
                 "display_name": "Cola",
@@ -169,6 +172,258 @@ class FormatForWatchTest(unittest.TestCase):
     def test_empty_input(self):
         self.assertEqual("", bridge.format_for_watch(""))
         self.assertEqual("", bridge.format_for_watch(None))
+
+
+# ---------------------------------------------------------------------------
+# format_for_watch: markdown table conversion
+# ---------------------------------------------------------------------------
+
+class FormatForWatchTableTest(unittest.TestCase):
+
+    def test_two_column_table_becomes_bullet_lines(self):
+        text = (
+            "| Name | Status |\n"
+            "|---|---|\n"
+            "| Cola | OK |\n"
+            "| Betmen | Down |"
+        )
+        out = bridge.format_for_watch(text)
+        self.assertIn("• Name: Cola | Status: OK", out)
+        self.assertIn("• Name: Betmen | Status: Down", out)
+        self.assertNotIn("---", out)
+        self.assertNotIn("| Name |", out)
+
+    def test_three_column_table(self):
+        text = "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |"
+        out = bridge.format_for_watch(text)
+        self.assertIn("• A: 1 | B: 2 | C: 3", out)
+
+    def test_alignment_colons_in_separator(self):
+        text = "| Left | Center | Right |\n|:---|:---:|---:|\n| a | b | c |"
+        out = bridge.format_for_watch(text)
+        self.assertIn("• Left: a | Center: b | Right: c", out)
+        self.assertNotIn(":---", out)
+
+    def test_table_with_text_before_and_after(self):
+        text = (
+            "Before table\n\n"
+            "| A | B |\n"
+            "|---|---|\n"
+            "| 1 | 2 |\n"
+            "\n"
+            "After table"
+        )
+        out = bridge.format_for_watch(text)
+        self.assertIn("Before table", out)
+        self.assertIn("After table", out)
+        self.assertIn("• A: 1 | B: 2", out)
+
+    def test_optional_outer_pipes_and_padded_cells(self):
+        text = "A | B\n--- | ---\n  1  |  2  "
+        out = bridge.format_for_watch(text)
+        self.assertIn("• A: 1 | B: 2", out)
+
+    def test_empty_cells_are_skipped(self):
+        text = "| A | B | C |\n|---|---|---|\n| 1 |  | 3 |"
+        out = bridge.format_for_watch(text)
+        self.assertIn("• A: 1 | C: 3", out)
+        self.assertNotIn("B:", out)
+
+    def test_escaped_pipe_inside_cell(self):
+        text = "| A | B |\n|---|---|\n| x \\| y | 2 |"
+        out = bridge.format_for_watch(text)
+        self.assertIn("• A: x | y | B: 2", out)
+
+    def test_ragged_data_rows_are_normalized(self):
+        text = "| A | B |\n|---|---|\n| 1 |\n| 2 | 3 | 4 |"
+        out = bridge.format_for_watch(text)
+        self.assertIn("• A: 1", out)
+        self.assertIn("• A: 2 | B: 3", out)
+
+    def test_header_and_separator_without_data_rows_is_left_alone(self):
+        text = "| A | B |\n|---|---|"
+        out = bridge.format_for_watch(text)
+        self.assertIn("| A | B |", out)
+        self.assertIn("|---|---|", out)
+
+    def test_pipe_line_without_separator_is_not_a_table(self):
+        text = "betmen|keyboard|orca-wear|ping"
+        self.assertEqual(text, bridge.format_for_watch(text))
+
+
+# ---------------------------------------------------------------------------
+# format_for_watch: preserve_inline_markdown
+# ---------------------------------------------------------------------------
+
+class PreserveInlineMarkdownTest(unittest.TestCase):
+
+    def test_default_strips_inline_markers(self):
+        out = bridge.format_for_watch("**bold** __also__ *italic* _too_ `code` ~~gone~~")
+        for marker in ("**", "__", "*", "_", "`", "~~"):
+            self.assertNotIn(marker, out)
+        for word in ("bold", "also", "italic", "too", "code", "gone"):
+            self.assertIn(word, out)
+
+    def test_preserve_keeps_supported_markers(self):
+        out = bridge.format_for_watch(
+            "**bold** *italic* `code`", preserve_inline_markdown=True
+        )
+        self.assertIn("**bold**", out)
+        self.assertIn("*italic*", out)
+        self.assertIn("`code`", out)
+
+    def test_preserve_still_strips_unsupported_markers(self):
+        out = bridge.format_for_watch(
+            "__bold__ _italic_ ~~gone~~", preserve_inline_markdown=True
+        )
+        self.assertNotIn("__", out)
+        self.assertNotIn("_", out)
+        self.assertNotIn("~~", out)
+        self.assertIn("bold", out)
+        self.assertIn("italic", out)
+        self.assertIn("gone", out)
+
+    def test_preserve_still_cleans_block_elements(self):
+        text = (
+            "# Title\n"
+            "![logo](https://x/y.png) and [docs](https://example.com)\n"
+            "> quoted\n"
+            "| A | B |\n"
+            "|---|---|\n"
+            "| **1** | `2` |"
+        )
+        out = bridge.format_for_watch(text, preserve_inline_markdown=True)
+        self.assertNotIn("#", out)
+        self.assertNotIn("![", out)
+        self.assertNotIn("https://", out)
+        self.assertNotIn(">", out)
+        self.assertIn("Title", out)
+        self.assertIn("logo", out)
+        self.assertIn("docs", out)
+        self.assertIn("quoted", out)
+        self.assertIn("• A: **1** | B: `2`", out)
+
+    def test_default_strips_markers_inside_table_cells(self):
+        text = "| A | B |\n|---|---|\n| **1** | `2` |"
+        out = bridge.format_for_watch(text)
+        self.assertIn("• A: 1 | B: 2", out)
+
+
+# ---------------------------------------------------------------------------
+# split_for_watch
+# ---------------------------------------------------------------------------
+
+class SplitForWatchTest(unittest.TestCase):
+
+    def test_short_text_returns_single_chunk_without_prefix(self):
+        self.assertEqual(["hello watch"], bridge.split_for_watch("hello watch"))
+
+    def test_empty_input_returns_single_empty_chunk(self):
+        self.assertEqual([""], bridge.split_for_watch(""))
+        self.assertEqual([""], bridge.split_for_watch(None))
+
+    def test_single_chunk_when_within_char_and_byte_limits(self):
+        text = "😀" * 100  # 100 chars, 400 UTF-8 bytes: fits both limits
+        self.assertEqual([text], bridge.split_for_watch(text))
+
+    def test_multibyte_text_over_byte_limit_is_split(self):
+        text = "😀" * 2000  # 2000 chars and 8000 UTF-8 bytes: over both limits
+        chunks = bridge.split_for_watch(text, max_chars=1200, max_chunks=6)
+        self.assertEqual(3, len(chunks))
+        for index, chunk in enumerate(chunks):
+            self.assertTrue(chunk.startswith("[%d/3]\n" % (index + 1)))
+            self.assertLessEqual(len(chunk), 1200)
+            self.assertLessEqual(len(chunk.encode("utf-8")), 3600)
+        bodies = [chunk.split("\n", 1)[1] for chunk in chunks]
+        self.assertEqual(2000, sum(body.count("😀") for body in bodies))
+
+    def test_byte_limit_splits_even_when_chars_fit(self):
+        text = "😀" * 1000  # 1000 chars <= 1200 but 4000 bytes > 3600
+        chunks = bridge.split_for_watch(text, max_chars=1200, max_chunks=6)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 1200)
+            self.assertLessEqual(len(chunk.encode("utf-8")), 3600)
+
+    def test_multi_paragraph_split_prefixed_and_within_limits(self):
+        paragraph = ("word " * 300).strip()
+        text = paragraph + "\n\n" + paragraph + "\n\n" + paragraph
+        chunks = bridge.split_for_watch(text, max_chars=1200, max_chunks=6)
+        self.assertEqual(6, len(chunks))
+        bodies = []
+        for index, chunk in enumerate(chunks):
+            self.assertTrue(chunk.startswith("[%d/6]\n" % (index + 1)))
+            self.assertLessEqual(len(chunk), 1200)
+            self.assertLessEqual(len(chunk.encode("utf-8")), 3600)
+            bodies.append(chunk.split("\n", 1)[1])
+        # no word is cut: all 900 words survive the split
+        self.assertEqual(900, sum(len(body.split()) for body in bodies))
+
+    def test_paragraph_boundary_beats_line_and_word(self):
+        text = "aaa\n\nbbb\nccc " + "ddd " * 200
+        chunks = bridge.split_for_watch(text, max_chars=100, max_chunks=10)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("aaa", chunks[0].split("\n", 1)[1])
+
+    def test_line_boundary_beats_word(self):
+        text = "aaa bbb\nccc ddd\n" + "eee " * 200
+        chunks = bridge.split_for_watch(text, max_chars=100, max_chunks=10)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("aaa bbb\nccc ddd", chunks[0].split("\n", 1)[1])
+
+    def test_sentence_boundary_beats_word(self):
+        text = "aaa. bbb " + "ccc " * 200
+        chunks = bridge.split_for_watch(text, max_chars=100, max_chunks=10)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("aaa.", chunks[0].split("\n", 1)[1])
+
+    def test_word_boundary_never_cuts_a_word(self):
+        text = "word " * 100
+        chunks = bridge.split_for_watch(text, max_chars=100, max_chunks=10)
+        self.assertGreater(len(chunks), 1)
+        bodies = [chunk.split("\n", 1)[1] for chunk in chunks]
+        for body in bodies:
+            self.assertEqual({"word"}, set(body.split()))
+        self.assertEqual(100, sum(len(body.split()) for body in bodies))
+
+    def test_hard_split_when_single_token_exceeds_budget(self):
+        text = "x" * 5000
+        chunks = bridge.split_for_watch(text, max_chars=100, max_chunks=60)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 100)
+            self.assertLessEqual(len(chunk.encode("utf-8")), 3600)
+        bodies = [chunk.split("\n", 1)[1] for chunk in chunks]
+        self.assertEqual(5000, sum(len(body) for body in bodies))
+
+    def test_max_chunks_cap_appends_continuation_notice(self):
+        text = "word " * 2000
+        chunks = bridge.split_for_watch(text, max_chars=1200, max_chunks=3)
+        self.assertEqual(3, len(chunks))
+        for index, chunk in enumerate(chunks):
+            self.assertTrue(chunk.startswith("[%d/3]\n" % (index + 1)))
+            self.assertLessEqual(len(chunk), 1200)
+            self.assertLessEqual(len(chunk.encode("utf-8")), 3600)
+        self.assertTrue(chunks[-1].endswith("… (lanjutan di Orca)"))
+        self.assertNotIn("lanjutan", chunks[0])
+        self.assertNotIn("lanjutan", chunks[1])
+
+    def test_split_preserves_inline_markdown_when_requested(self):
+        text = ("**bold** move " * 200).strip()
+        chunks = bridge.split_for_watch(
+            text, max_chars=200, max_chunks=10, preserve_inline_markdown=True
+        )
+        self.assertGreater(len(chunks), 1)
+        joined = " ".join(chunk.split("\n", 1)[1] for chunk in chunks)
+        self.assertIn("**bold**", joined)
+
+    def test_split_strips_inline_markdown_by_default(self):
+        text = ("**bold** move " * 200).strip()
+        chunks = bridge.split_for_watch(text, max_chars=200, max_chunks=10)
+        self.assertGreater(len(chunks), 1)
+        joined = " ".join(chunk.split("\n", 1)[1] for chunk in chunks)
+        self.assertNotIn("**", joined)
+        self.assertIn("bold", joined)
 
 
 # ---------------------------------------------------------------------------
@@ -415,10 +670,25 @@ class CommandRunnerEndToEndTest(unittest.TestCase):
                 token="global-secret",
             )
             self.assertEqual(202, status)
-            self.assertTrue(MockNtfyHandler.event.wait(timeout=15))
-            published = MockNtfyHandler.received[-1]
-            self.assertLessEqual(len(published["body"]), 1200)
-            self.assertNotIn("##", published["body"])
+            raw_reply = ("## Header\n" + "word " * 2000 + "\n").strip()
+            expected = bridge.split_for_watch(raw_reply)
+            self.assertGreater(len(expected), 1, "expected multi-bubble chunking")
+            deadline = time.time() + 15
+            while (
+                len(MockNtfyHandler.received) < len(expected)
+                and time.time() < deadline
+            ):
+                time.sleep(0.05)
+            received = MockNtfyHandler.received
+            self.assertEqual(len(expected), len(received))
+            total = len(received)
+            for index, message in enumerate(received):
+                body = message["body"]
+                self.assertEqual(expected[index], body)
+                self.assertLessEqual(len(body), 1200)
+                self.assertLessEqual(len(body.encode("utf-8")), 3600)
+                self.assertNotIn("##", body)
+                self.assertTrue(body.startswith("[%d/%d]\n" % (index + 1, total)))
         finally:
             self.config["bots"]["betmen"]["argv"] = ECHO_ARGV
 
@@ -702,7 +972,7 @@ class MaxReplyCharsTest(unittest.TestCase):
     def setUp(self):
         MockNtfyHandler.reset()
 
-    def _run_and_get_body(self, config):
+    def _run_and_get_bodies(self, config):
         bridge.process_webhook(config, {
             "bot": "betmen",
             "source": "orca-wear",
@@ -710,15 +980,20 @@ class MaxReplyCharsTest(unittest.TestCase):
             "text": "hi",
         })
         self.assertTrue(MockNtfyHandler.received, "expected an ntfy publish")
-        return MockNtfyHandler.received[-1]["body"]
+        return [message["body"] for message in MockNtfyHandler.received]
+
+    def _assert_within_limits(self, bodies, max_chars):
+        for body in bodies:
+            self.assertLessEqual(len(body), max_chars)
+            self.assertLessEqual(len(body.encode("utf-8")), 3600)
 
     def test_global_max_reply_chars(self):
         config = make_config(self.ntfy_port, max_reply_chars=60)
         config["bots"]["betmen"]["argv"] = [
             sys.executable, "-c", "print('word ' * 100)",
         ]
-        body = self._run_and_get_body(config)
-        self.assertLessEqual(len(body), 60)
+        bodies = self._run_and_get_bodies(config)
+        self._assert_within_limits(bodies, 60)
 
     def test_bot_level_max_reply_chars_overrides_global(self):
         config = make_config(self.ntfy_port, max_reply_chars=500)
@@ -726,16 +1001,150 @@ class MaxReplyCharsTest(unittest.TestCase):
         config["bots"]["betmen"]["argv"] = [
             sys.executable, "-c", "print('word ' * 100)",
         ]
-        body = self._run_and_get_body(config)
-        self.assertLessEqual(len(body), 40)
+        bodies = self._run_and_get_bodies(config)
+        self._assert_within_limits(bodies, 40)
 
     def test_default_max_reply_chars_when_unconfigured(self):
         config = make_config(self.ntfy_port)
         config["bots"]["betmen"]["argv"] = [
             sys.executable, "-c", "print('word ' * 2000)",
         ]
-        body = self._run_and_get_body(config)
-        self.assertLessEqual(len(body), bridge.DEFAULT_MAX_CHARS)
+        bodies = self._run_and_get_bodies(config)
+        self._assert_within_limits(bodies, bridge.DEFAULT_MAX_CHARS)
+
+
+# ---------------------------------------------------------------------------
+# Chunked publishing end-to-end (process_webhook -> mock ntfy)
+# ---------------------------------------------------------------------------
+
+class ChunkedPublishEndToEndTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        MockNtfyHandler.reset()
+        cls.ntfy_server, cls.ntfy_port = start_server(MockNtfyHandler)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ntfy_server.shutdown()
+        cls.ntfy_server.server_close()
+
+    def setUp(self):
+        MockNtfyHandler.reset()
+
+    def _payload(self):
+        return {"bot": "betmen", "source": "orca-wear", "via": "voice", "text": "hi"}
+
+    def test_long_reply_publishes_multiple_ordered_chunks(self):
+        config = make_config(
+            self.ntfy_port, max_reply_chars=200, max_reply_chunks=10
+        )
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c",
+            "print(('para one ' * 30).strip() + '\\n\\n' + ('para two ' * 30).strip())",
+        ]
+        bridge.process_webhook(config, self._payload())
+        received = MockNtfyHandler.received
+        self.assertGreater(len(received), 1)
+        total = len(received)
+        bodies = []
+        for index, message in enumerate(received):
+            self.assertEqual("/test-topic", message["path"])
+            self.assertEqual("Betmen", message["title"])
+            body = message["body"]
+            self.assertTrue(body.startswith("[%d/%d]\n" % (index + 1, total)))
+            self.assertLessEqual(len(body), 200)
+            self.assertLessEqual(len(body.encode("utf-8")), 3600)
+            bodies.append(body.split("\n", 1)[1])
+        # ordering: every para-one chunk arrives before any para-two chunk
+        first_two = next(i for i, body in enumerate(bodies) if "para two" in body)
+        self.assertTrue(all("para one" in body for body in bodies[:first_two]))
+        # no words lost across the chunk boundaries
+        self.assertEqual(120, sum(len(body.split()) for body in bodies))
+
+    def test_chunk_delay_sec_pauses_between_chunks(self):
+        config = make_config(
+            self.ntfy_port, max_reply_chars=100, max_reply_chunks=10,
+            chunk_delay_sec=0.5,
+        )
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('word ' * 100)",
+        ]
+        with mock.patch.object(bridge.time, "sleep") as sleep_mock:
+            bridge.process_webhook(config, self._payload())
+        received = MockNtfyHandler.received
+        self.assertGreater(len(received), 1)
+        self.assertEqual(len(received) - 1, sleep_mock.call_count)
+        for call in sleep_mock.call_args_list:
+            self.assertEqual(0.5, call.args[0])
+
+    def test_zero_chunk_delay_means_no_sleep(self):
+        config = make_config(
+            self.ntfy_port, max_reply_chars=100, max_reply_chunks=10,
+            chunk_delay_sec=0,
+        )
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('word ' * 100)",
+        ]
+        with mock.patch.object(bridge.time, "sleep") as sleep_mock:
+            bridge.process_webhook(config, self._payload())
+        self.assertGreater(len(MockNtfyHandler.received), 1)
+        sleep_mock.assert_not_called()
+
+    def test_default_chunk_delay_used_when_unconfigured(self):
+        config = make_config(self.ntfy_port, max_reply_chars=100, max_reply_chunks=10)
+        config.pop("chunk_delay_sec", None)
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('word ' * 100)",
+        ]
+        with mock.patch.object(bridge.time, "sleep") as sleep_mock:
+            bridge.process_webhook(config, self._payload())
+        received = MockNtfyHandler.received
+        self.assertGreater(len(received), 1)
+        self.assertEqual(len(received) - 1, sleep_mock.call_count)
+        for call in sleep_mock.call_args_list:
+            self.assertEqual(0.35, call.args[0])
+
+    def test_max_reply_chunks_config_caps_published_bubbles(self):
+        config = make_config(self.ntfy_port, max_reply_chunks=2)
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('word ' * 2000)",
+        ]
+        bridge.process_webhook(config, self._payload())
+        received = MockNtfyHandler.received
+        self.assertEqual(2, len(received))
+        self.assertTrue(received[0]["body"].startswith("[1/2]\n"))
+        self.assertTrue(received[1]["body"].startswith("[2/2]\n"))
+        self.assertTrue(received[1]["body"].endswith("… (lanjutan di Orca)"))
+
+    def test_per_bot_max_reply_chunks_overrides_global(self):
+        config = make_config(self.ntfy_port, max_reply_chunks=5)
+        config["bots"]["betmen"]["max_reply_chunks"] = 2
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('word ' * 2000)",
+        ]
+        bridge.process_webhook(config, self._payload())
+        self.assertEqual(2, len(MockNtfyHandler.received))
+
+    def test_preserve_inline_markdown_global_config(self):
+        config = make_config(self.ntfy_port, preserve_inline_markdown=True)
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('**bold** move')",
+        ]
+        bridge.process_webhook(config, self._payload())
+        body = MockNtfyHandler.received[-1]["body"]
+        self.assertIn("**bold**", body)
+
+    def test_preserve_inline_markdown_per_bot_overrides_global(self):
+        config = make_config(self.ntfy_port, preserve_inline_markdown=True)
+        config["bots"]["betmen"]["preserve_inline_markdown"] = False
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print('**bold** move')",
+        ]
+        bridge.process_webhook(config, self._payload())
+        body = MockNtfyHandler.received[-1]["body"]
+        self.assertNotIn("**", body)
+        self.assertIn("bold", body)
 
 
 if __name__ == "__main__":

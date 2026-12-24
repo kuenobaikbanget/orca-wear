@@ -26,9 +26,49 @@ Python 3.8+ standard library only — no pip installs, no virtualenv required.
     worker thread and the reply is published to ntfy with `Title: <display_name>`
 - Runner errors are published back to ntfy as a concise `Error: ...` notice so the
   watch user sees that something failed.
-- Replies are cleaned by `format_for_watch()` (code fences, headers, links, bold /
-  italic markers and duplicate blank lines removed) and truncated to 1200 chars so
-  they stay readable on the watch and within ntfy inline message limits.
+- Replies are cleaned for the watch and published with `split_for_watch()`: short
+  replies go out as a single bubble, longer ones are split into ordered
+  `[1/N]`..`[N/N]` chunks along natural boundaries instead of being hard
+  truncated. Every chunk stays within `max_reply_chars` characters and 3600 UTF-8
+  bytes (ntfy's inline message limit is 4096 bytes), and at most
+  `max_reply_chunks` bubbles are sent — when content is left over, the last chunk
+  ends with `… (lanjutan di Orca)`.
+
+## Reply formatting & chunking
+
+`format_for_watch()` / `split_for_watch()` clean every reply before publishing:
+
+- fenced code blocks: fence markers dropped, inner content kept
+- **markdown pipe tables** (`| A | B |` + `|---|---|` + data rows) are converted to
+  watch-friendly bullet lines, one per data row, using the header names:
+  `• A: val1 | B: val2`. Empty cells are skipped; optional outer pipes, padded
+  cells, alignment colons (`:---:`) and escaped `\|` pipes are handled.
+- images `![alt](url)` → `alt`, links `[label](url)` → `label`
+- headings `#` and blockquote `>` markers stripped
+- duplicate blank lines collapsed
+- inline markers (`**bold**`, `__bold__`, `*italic*`, `_italic_`, `` `code` ``,
+  `~~strike~~`) stripped by default
+
+With `"preserve_inline_markdown": true`, `**bold**`, `*italic*` and `` `code` ``
+are kept intact (tables are still converted, headings/images/links still cleaned)
+so the watch's rich markdown renderer can display them; the other markers
+(`__`, `_`, `~~`) are still stripped.
+
+Long replies are split along natural boundaries in priority order: paragraph
+(`\n\n`) → line (`\n`) → sentence (`. `/`! `/`? `) → word (space) → hard character
+split only when a single token exceeds the limit. Multi-chunk replies are
+prefixed `[1/N]`..`[N/N]`; a single-chunk reply carries no prefix. Chunks are
+published sequentially with a small `chunk_delay_sec` pause between them so ntfy
+delivers them in exact order.
+
+All of these keys can be set globally or per bot (per-bot wins):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_reply_chars` | `1200` | max characters per bubble (prefix included) |
+| `max_reply_chunks` | `6` | max bubbles per reply; overflow ends with `… (lanjutan di Orca)` |
+| `preserve_inline_markdown` | `false` | keep `**bold**` / `*italic*` / `` `code` `` for the watch renderer |
+| `chunk_delay_sec` | `0.35` | pause between chunk publishes; `0` disables it |
 
 ## Bot runner modes
 
@@ -179,6 +219,10 @@ and `ntfyToken` on the watch (subscribe).
 python3 -m unittest discover -s bridge -v
 ```
 
-Covers auth (401/202), malformed payloads (400), `format_for_watch`, the
-`command` runner end-to-end against a mock ntfy server, and `orca_agent` JSON
-reply extraction (plus a full run against a fake `orca` binary).
+Covers auth (401/202), malformed payloads (400), `format_for_watch` (including
+markdown table conversion and `preserve_inline_markdown`), `split_for_watch`
+(boundary priorities, `[1/N]` prefixes, UTF-8 byte limits, the `max_chunks` cap
+with the continuation notice), the `command` runner end-to-end against a mock
+ntfy server (including multi-chunk ordered publishing and `chunk_delay_sec`),
+and `orca_agent` JSON reply extraction (plus a full run against a fake `orca`
+binary).
