@@ -81,6 +81,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Restore the locked target bot ids if Wear OS recreated this Activity
+        // while the system voice/keyboard input was open, so the pending result
+        // is still dispatched to the bot that was active when the user tapped.
+        if (savedInstanceState != null) {
+            voiceTargetBotId = savedInstanceState.getString(KEY_VOICE_TARGET_BOT_ID)
+            keyboardTargetBotId = savedInstanceState.getString(KEY_KEYBOARD_TARGET_BOT_ID)
+        }
+
         handleLaunchIntent(intent)
 
         setContent {
@@ -126,6 +134,14 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         viewModel.onAppBackgrounded()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Persist the locked target bot ids so they survive Activity recreation
+        // while an external voice/keyboard input activity is showing.
+        outState.putString(KEY_VOICE_TARGET_BOT_ID, voiceTargetBotId)
+        outState.putString(KEY_KEYBOARD_TARGET_BOT_ID, keyboardTargetBotId)
     }
 
     private fun maybeRequestNotificationPermission() {
@@ -233,5 +249,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_BOT_ID = "extra_bot_id"
         const val EXTRA_START_VOICE = "extra_start_voice"
         private const val REMOTE_INPUT_KEY = "orca_wear_keyboard_input"
+        private const val KEY_VOICE_TARGET_BOT_ID = "voice_target_bot_id"
+        private const val KEY_KEYBOARD_TARGET_BOT_ID = "keyboard_target_bot_id"
     }
 }

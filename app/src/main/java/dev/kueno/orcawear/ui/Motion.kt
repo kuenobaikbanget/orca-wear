@@ -120,7 +120,9 @@ fun rememberEntranceModifier(
     animationsEnabled: Boolean = rememberAnimationsEnabled(),
     durationMillis: Int = ENTRANCE_DURATION_MS
 ): Modifier {
-    val progress = remember { Animatable(if (animate && animationsEnabled) 0f else 1f) }
+    // Keyed on `animate` so the very first frame with animate=true starts from 0f
+    // (invisible) and animates to 1f — never a 1f->1f no-op or a full-visibility flash.
+    val progress = remember(animate) { Animatable(if (animate && animationsEnabled) 0f else 1f) }
     LaunchedEffect(animate, animationsEnabled) {
         if (animate && animationsEnabled) {
             progress.animateTo(

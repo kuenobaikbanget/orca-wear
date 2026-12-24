@@ -77,7 +77,6 @@ import dev.kueno.orcawear.model.SendStatus
 import dev.kueno.orcawear.network.NtfyConnectionState
 import dev.kueno.orcawear.ui.theme.OrcaColors
 import dev.kueno.orcawear.ui.theme.parseHexColor
-import kotlinx.coroutines.delay
 
 private enum class SwipeLayer {
     CHAT,
@@ -276,39 +275,6 @@ fun OrcaWearApp(
     }
 }
 
-/**
- * Tracks which message ids genuinely just arrived so only those play the GPU-only
- * entrance animation. The seen-set is reset per active bot and per screen
- * composition, so rotary-scroll recycling and bot switches never replay entrances.
- */
-@Composable
-private fun rememberNewMessageIds(activeBotId: String, messages: List<ChatMessage>): Set<String> {
-    var newIds by remember { mutableStateOf(emptySet<String>()) }
-    val seenIds = remember(activeBotId) { mutableSetOf<String>() }
-
-    LaunchedEffect(activeBotId, messages) {
-        val currentIds = messages.mapTo(HashSet()) { it.id }
-        val added = currentIds - seenIds
-        val hadSeen = seenIds.isNotEmpty()
-        seenIds.addAll(currentIds)
-        seenIds.retainAll(currentIds)
-        if (hadSeen && added.isNotEmpty()) {
-            newIds = added
-        }
-    }
-
-    // Clear the "new" marks shortly after the entrance window so items composed
-    // later (e.g. scrolled back into view) do not animate again.
-    LaunchedEffect(newIds) {
-        if (newIds.isNotEmpty()) {
-            delay(ENTRANCE_DURATION_MS + 200L)
-            newIds = emptySet()
-        }
-    }
-
-    return newIds
-}
-
 @Composable
 private fun ChatThreadScreen(
     state: ChatUiState,
@@ -320,7 +286,18 @@ private fun ChatThreadScreen(
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
     val animationsEnabled = rememberAnimationsEnabled()
-    val newMessageIds = rememberNewMessageIds(state.activeBotId, state.messages)
+
+    // Ids of messages already seen in this bot thread. Initialized synchronously
+    // with the current history on first composition for the bot, so existing
+    // messages never animate while an empty thread starts with an empty set (its
+    // first message DOES animate). Updated after each composition — a plain
+    // MutableSet, so these writes never trigger recomposition.
+    val knownMessageIds = remember(state.activeBotId) {
+        state.messages.mapTo(mutableSetOf()) { it.id }
+    }
+    LaunchedEffect(state.activeBotId, state.messages) {
+        knownMessageIds.addAll(state.messages.map { it.id })
+    }
 
     val hasOverlay = state.activeSheet != ActiveSheet.NONE || state.pendingVoiceConfirmText != null
     val showThinking = state.isSending || state.isAwaitingReply
@@ -413,7 +390,12 @@ private fun ChatThreadScreen(
                         // Wear Compose Foundation's ScalingLazyListItemScope has no
                         // Modifier.animateItem(); use the GPU-only fade+slide entrance
                         // for genuinely new messages instead (no layout thrash).
-                        val animateEntrance = message.id in newMessageIds
+                        // Captured on the item's very first frame: a new message is
+                        // not yet in knownMessageIds (only updated after composition
+                        // via LaunchedEffect), so it animates from 0f immediately —
+                        // including message #1 in an empty thread. Recycled items are
+                        // already known, so scrolling never replays the entrance.
+                        val animateEntrance = remember(message.id) { message.id !in knownMessageIds }
                         if (message.sender == MessageSender.USER) {
                             UserBubble(
                                 message = message,
