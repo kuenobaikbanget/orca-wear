@@ -1,0 +1,28 @@
+{
+  "ntfyBaseUrl": "https://ntfy.sh",
+  "ntfyTopic": "",
+  "ntfyToken": "",
+  "bots": [
+    {
+      "id": "cola",
+      "name": "Cola",
+      "host": "Local PC",
+      "accentHex": "#38BDF8",
+      "webhookUrl": ""
+    },
+    {
+      "id": "betmen",
+      "name": "Betmen",
+      "host": "VPS Dev",
+      "accentHex": "#FBBF24",
+      "webhookUrl": ""
+    },
+    {
+      "id": "cimol",
+      "name": "Cimol",
+      "host": "VPS Tencent",
+      "accentHex": "#34D399",
+      "webhookUrl": ""
+    }
+  ]
+}

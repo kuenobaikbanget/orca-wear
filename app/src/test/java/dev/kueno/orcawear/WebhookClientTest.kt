@@ -1,0 +1,95 @@
+package dev.kueno.orcawear
+
+import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.WebhookPayload
+import dev.kueno.orcawear.network.WebhookClient
+import dev.kueno.orcawear.network.WebhookResult
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WebhookClientTest {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun `serializes expected webhook payload JSON with source orca-wear`() {
+        val client = WebhookClient()
+        val payloadJson = client.buildPayloadJson(
+            botId = "cola",
+            via = "voice",
+            text = "Cek status deploy"
+        )
+
+        val decoded = json.decodeFromString(WebhookPayload.serializer(), payloadJson)
+        assertEquals("cola", decoded.bot)
+        assertEquals("orca-wear", decoded.source)
+        assertEquals("voice", decoded.via)
+        assertEquals("Cek status deploy", decoded.text)
+        assertTrue(payloadJson.contains("\"source\":\"orca-wear\""))
+    }
+
+    @Test
+    fun `returns DemoMode when webhookUrl is blank`() = runTest {
+        val client = WebhookClient()
+        val bot = BotConfig(id = "cola", name = "Cola", webhookUrl = "")
+
+        val result = client.sendMessage(bot = bot, via = "voice", text = "Halo")
+        assertEquals(WebhookResult.DemoMode, result)
+    }
+
+    @Test
+    fun `posts JSON payload and returns Success on 2xx`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+        server.start()
+        try {
+            val client = WebhookClient()
+            val bot = BotConfig(
+                id = "betmen",
+                name = "Betmen",
+                webhookUrl = server.url("/webhook/betmen").toString()
+            )
+
+            val result = client.sendMessage(bot = bot, via = "keyboard", text = "Cek PR")
+            assertEquals(WebhookResult.Success, result)
+
+            val recorded = server.takeRequest()
+            assertEquals("POST", recorded.method)
+            assertEquals("/webhook/betmen", recorded.path)
+            val bodyText = recorded.body.readUtf8()
+            val decoded = json.decodeFromString(WebhookPayload.serializer(), bodyText)
+            assertEquals("betmen", decoded.bot)
+            assertEquals("orca-wear", decoded.source)
+            assertEquals("keyboard", decoded.via)
+            assertEquals("Cek PR", decoded.text)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `returns Failure on non-2xx HTTP status`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(502).setBody("Bad Gateway"))
+        server.start()
+        try {
+            val client = WebhookClient()
+            val bot = BotConfig(
+                id = "cimol",
+                name = "Cimol",
+                webhookUrl = server.url("/webhook/cimol").toString()
+            )
+
+            val result = client.sendMessage(bot = bot, via = "voice", text = "Status?")
+            assertTrue(result is WebhookResult.Failure)
+            assertEquals("HTTP 502", (result as WebhookResult.Failure).reason)
+        } finally {
+            server.shutdown()
+        }
+    }
+}

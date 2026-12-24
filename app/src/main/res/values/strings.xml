@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Orca</string>
+    <string name="tile_label">Orca Bots</string>
+    <string name="tile_description">Ketuk bot untuk langsung bicara di Orca Wear</string>
+</resources>

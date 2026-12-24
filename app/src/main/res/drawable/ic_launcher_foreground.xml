@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist AMOLED Orca ring + voice wave -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,26 A28,28 0 1,1 53.99,26 Z"
+        android:strokeWidth="4.5"
+        android:strokeColor="#FFFFFF" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M54,42 A3,3 0 0,1 57,45 L57,63 A3,3 0 0,1 51,63 L51,45 A3,3 0 0,1 54,42 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M43,48 A2.5,2.5 0 0,1 45.5,50.5 L45.5,57.5 A2.5,2.5 0 0,1 40.5,57.5 L40.5,50.5 A2.5,2.5 0 0,1 43,48 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M65,48 A2.5,2.5 0 0,1 67.5,50.5 L67.5,57.5 A2.5,2.5 0 0,1 62.5,57.5 L62.5,50.5 A2.5,2.5 0 0,1 65,48 Z" />
+</vector>

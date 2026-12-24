@@ -1,0 +1,157 @@
+package dev.kueno.orcawear
+
+import android.app.RemoteInput
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.os.Bundle
+import android.speech.RecognizerIntent
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.wear.input.RemoteInputIntentHelper
+import dev.kueno.orcawear.ui.ActiveSheet
+import dev.kueno.orcawear.ui.ChatViewModel
+import dev.kueno.orcawear.ui.OrcaWearApp
+import dev.kueno.orcawear.ui.theme.OrcaWearTheme
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: ChatViewModel by viewModels()
+
+    private val voiceRecognizerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spokenText = matches?.firstOrNull()?.trim().orEmpty()
+            if (spokenText.isNotEmpty()) {
+                viewModel.onVoiceRecognized(spokenText)
+            }
+        }
+    }
+
+    private val remoteInputLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val bundle = RemoteInput.getResultsFromIntent(result.data)
+            val typedText = bundle?.getCharSequence(REMOTE_INPUT_KEY)?.toString()?.trim().orEmpty()
+            if (typedText.isNotEmpty()) {
+                viewModel.sendMessage(text = typedText, via = "keyboard")
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        handleLaunchIntent(intent)
+
+        setContent {
+            val uiState by viewModel.uiState.collectAsState()
+            OrcaWearTheme {
+                OrcaWearApp(
+                    state = uiState,
+                    onLaunchVoice = ::launchVoiceRecognizer,
+                    onLaunchSystemKeyboard = ::launchSystemKeyboard,
+                    onOpenBotSwitcher = { viewModel.openSheet(ActiveSheet.BOT_SWITCHER) },
+                    onOpenKeyboardSheet = { viewModel.openSheet(ActiveSheet.KEYBOARD_INPUT) },
+                    onDismissSheet = viewModel::dismissSheet,
+                    onSelectBot = { botId -> viewModel.selectBot(botId) },
+                    onQuickReply = { text -> viewModel.sendMessage(text = text, via = "keyboard") },
+                    onRetryMessage = viewModel::retryMessage,
+                    onToggleVoiceAutoSend = viewModel::toggleVoiceAutoSend,
+                    onClearActiveChat = viewModel::clearActiveChat,
+                    onConfirmPendingVoice = viewModel::confirmPendingVoice,
+                    onCancelPendingVoice = viewModel::cancelPendingVoice
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.reloadConfigAndAvatars()
+        viewModel.startNtfyStream()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.stopNtfyStream()
+    }
+
+    private fun handleLaunchIntent(launchIntent: Intent?) {
+        if (launchIntent == null) return
+
+        val requestedBotId = launchIntent.getStringExtra(EXTRA_BOT_ID)
+        if (!requestedBotId.isNullOrBlank()) {
+            viewModel.selectBot(requestedBotId, closeSheet = true)
+            launchIntent.removeExtra(EXTRA_BOT_ID)
+        }
+
+        val startVoice = launchIntent.getBooleanExtra(EXTRA_START_VOICE, false)
+        if (startVoice) {
+            launchIntent.removeExtra(EXTRA_START_VOICE)
+            window.decorView.post {
+                launchVoiceRecognizer()
+            }
+        }
+    }
+
+    private fun launchVoiceRecognizer() {
+        val activeBot = viewModel.uiState.value.activeBot
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Bicara ke ${activeBot.name}…")
+        }
+        try {
+            voiceRecognizerLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(
+                this,
+                "Input suara tidak tersedia, buka keyboard",
+                Toast.LENGTH_SHORT
+            ).show()
+            viewModel.openSheet(ActiveSheet.KEYBOARD_INPUT)
+        }
+    }
+
+    private fun launchSystemKeyboard() {
+        val activeBot = viewModel.uiState.value.activeBot
+        val remoteInputs = listOf(
+            RemoteInput.Builder(REMOTE_INPUT_KEY)
+                .setLabel("Pesan untuk ${activeBot.name}")
+                .build()
+        )
+        val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
+        RemoteInputIntentHelper.putRemoteInputsExtra(intent, remoteInputs)
+        try {
+            remoteInputLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(
+                this,
+                "Keyboard sistem tidak tersedia",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    companion object {
+        const val EXTRA_BOT_ID = "extra_bot_id"
+        const val EXTRA_START_VOICE = "extra_start_voice"
+        private const val REMOTE_INPUT_KEY = "orca_wear_keyboard_input"
+    }
+}

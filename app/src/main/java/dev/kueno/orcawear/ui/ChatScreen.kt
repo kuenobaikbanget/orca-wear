@@ -1,0 +1,735 @@
+package dev.kueno.orcawear.ui
+
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.res.painterResource
+import dev.kueno.orcawear.R
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.lazy.AutoCenteringParams
+import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
+import androidx.wear.compose.foundation.lazy.items
+import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
+import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
+import androidx.wear.compose.foundation.rotary.rotaryScrollable
+import androidx.wear.compose.material.Icon
+import androidx.wear.compose.material.PositionIndicator
+import androidx.wear.compose.material.Scaffold
+import androidx.wear.compose.material.Text
+import androidx.wear.compose.material.TimeText
+import androidx.wear.compose.material.TimeTextDefaults
+import androidx.wear.compose.material.Vignette
+import androidx.wear.compose.material.VignettePosition
+import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ChatMessage
+import dev.kueno.orcawear.model.MessageSender
+import dev.kueno.orcawear.model.SendStatus
+import dev.kueno.orcawear.network.NtfyConnectionState
+import dev.kueno.orcawear.ui.theme.OrcaColors
+import dev.kueno.orcawear.ui.theme.parseHexColor
+
+@Composable
+fun OrcaWearApp(
+    state: ChatUiState,
+    onLaunchVoice: () -> Unit,
+    onLaunchSystemKeyboard: () -> Unit,
+    onOpenBotSwitcher: () -> Unit,
+    onOpenKeyboardSheet: () -> Unit,
+    onDismissSheet: () -> Unit,
+    onSelectBot: (String) -> Unit,
+    onQuickReply: (String) -> Unit,
+    onRetryMessage: (String) -> Unit,
+    onToggleVoiceAutoSend: () -> Unit,
+    onClearActiveChat: () -> Unit,
+    onConfirmPendingVoice: () -> Unit,
+    onCancelPendingVoice: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OrcaColors.PureBlack)
+    ) {
+        ChatThreadScreen(
+            state = state,
+            onLaunchVoice = onLaunchVoice,
+            onOpenBotSwitcher = onOpenBotSwitcher,
+            onOpenKeyboardSheet = onOpenKeyboardSheet,
+            onRetryMessage = onRetryMessage
+        )
+
+        when (state.activeSheet) {
+            ActiveSheet.BOT_SWITCHER -> {
+                BotSwitcherSheet(
+                    bots = state.config.bots,
+                    activeBot = state.activeBot,
+                    messageCounts = state.messageCounts,
+                    voiceAutoSend = state.voiceAutoSend,
+                    avatarVersion = state.avatarVersion,
+                    onSelectBot = onSelectBot,
+                    onToggleVoiceAutoSend = onToggleVoiceAutoSend,
+                    onClearActiveChat = onClearActiveChat,
+                    onDismiss = onDismissSheet
+                )
+            }
+
+            ActiveSheet.KEYBOARD_INPUT -> {
+                KeyboardInputSheet(
+                    bot = state.activeBot,
+                    onQuickReply = onQuickReply,
+                    onOpenSystemKeyboard = onLaunchSystemKeyboard,
+                    onDismiss = onDismissSheet
+                )
+            }
+
+            ActiveSheet.NONE -> Unit
+        }
+
+        val pendingVoice = state.pendingVoiceConfirmText
+        if (pendingVoice != null) {
+            VoiceConfirmOverlay(
+                bot = state.activeBot,
+                recognizedText = pendingVoice,
+                onConfirm = onConfirmPendingVoice,
+                onCancel = onCancelPendingVoice
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatThreadScreen(
+    state: ChatUiState,
+    onLaunchVoice: () -> Unit,
+    onOpenBotSwitcher: () -> Unit,
+    onOpenKeyboardSheet: () -> Unit,
+    onRetryMessage: (String) -> Unit
+) {
+    val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
+    val focusRequester = remember { FocusRequester() }
+
+    val hasOverlay = state.activeSheet != ActiveSheet.NONE || state.pendingVoiceConfirmText != null
+
+    LaunchedEffect(hasOverlay) {
+        if (!hasOverlay) {
+            focusRequester.requestFocus()
+        }
+    }
+
+    LaunchedEffect(state.activeBotId, state.messages.size, state.isSending) {
+        val totalItems = state.messages.size + (if (state.isSending) 1 else 0)
+        if (totalItems > 0) {
+            listState.animateScrollToItem(index = totalItems - 1)
+        }
+    }
+
+    Scaffold(
+        timeText = {
+            TimeText(
+                timeTextStyle = TimeTextDefaults.timeTextStyle(
+                    color = OrcaColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+            )
+        },
+        vignette = { Vignette(vignettePosition = VignettePosition.TopAndBottom) },
+        positionIndicator = {
+            if (state.messages.isNotEmpty()) {
+                PositionIndicator(scalingLazyListState = listState)
+            }
+        },
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OrcaColors.PureBlack)
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (state.messages.isEmpty() && !state.isSending) {
+                EmptyBotThreadState(
+                    bot = state.activeBot,
+                    avatarVersion = state.avatarVersion,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = 48.dp, bottom = 58.dp, start = 20.dp, end = 20.dp)
+                )
+            } else {
+                ScalingLazyColumn(
+                    state = listState,
+                    autoCentering = AutoCenteringParams(itemIndex = 0),
+                    contentPadding = PaddingValues(
+                        top = 56.dp,
+                        bottom = 66.dp,
+                        start = 14.dp,
+                        end = 14.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .rotaryScrollable(
+                            behavior = RotaryScrollableDefaults.behavior(scrollableState = listState),
+                            focusRequester = focusRequester
+                        )
+                ) {
+                    items(items = state.messages, key = { it.id }) { message ->
+                        if (message.sender == MessageSender.USER) {
+                            UserBubble(
+                                message = message,
+                                onRetry = { onRetryMessage(message.id) }
+                            )
+                        } else {
+                            BotBubble(
+                                bot = state.activeBot,
+                                message = message,
+                                avatarVersion = state.avatarVersion
+                            )
+                        }
+                    }
+
+                    if (state.isSending) {
+                        item(key = "thinking_indicator") {
+                            ThinkingIndicatorBubble(
+                                bot = state.activeBot,
+                                avatarVersion = state.avatarVersion
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Top gradient fade + clickable Bot Switcher Pill
+            Box(
+                contentAlignment = Alignment.TopCenter,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                OrcaColors.PureBlack,
+                                OrcaColors.PureBlack.copy(alpha = 0.88f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+                    .padding(top = 22.dp, bottom = 10.dp)
+            ) {
+                BotSwitcherPill(
+                    bot = state.activeBot,
+                    avatarVersion = state.avatarVersion,
+                    ntfyState = state.ntfyState,
+                    onClick = onOpenBotSwitcher
+                )
+            }
+
+            // Bottom gradient fade + Voice-First Action Dock
+            Box(
+                contentAlignment = Alignment.BottomCenter,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                OrcaColors.PureBlack.copy(alpha = 0.90f),
+                                OrcaColors.PureBlack
+                            )
+                        )
+                    )
+                    .padding(top = 12.dp, bottom = 14.dp, start = 18.dp, end = 18.dp)
+            ) {
+                BottomVoiceActionDock(
+                    onLaunchVoice = onLaunchVoice,
+                    onOpenKeyboardSheet = onOpenKeyboardSheet
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotSwitcherPill(
+    bot: BotConfig,
+    avatarVersion: Int,
+    ntfyState: NtfyConnectionState,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(OrcaColors.CardSurface)
+            .border(1.dp, OrcaColors.UserSurface, CircleShape)
+            .clickable(onClick = onClick)
+            .padding(start = 5.dp, end = 9.dp, top = 4.dp, bottom = 4.dp)
+    ) {
+        BotAvatar(
+            bot = bot,
+            size = 20.dp,
+            avatarVersion = avatarVersion
+        )
+        Text(
+            text = bot.name,
+            color = OrcaColors.TextPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 88.dp)
+        )
+        if (ntfyState == NtfyConnectionState.CONNECTED) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(OrcaColors.LiveGreen)
+            )
+        }
+        Icon(
+            painter = painterResource(id = R.drawable.ic_chevron_down),
+            contentDescription = "Ganti bot",
+            tint = OrcaColors.TextSecondary,
+            modifier = Modifier.size(14.dp)
+        )
+    }
+}
+
+@Composable
+private fun EmptyBotThreadState(
+    bot: BotConfig,
+    avatarVersion: Int,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+    ) {
+        BotAvatar(
+            bot = bot,
+            size = 40.dp,
+            avatarVersion = avatarVersion
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = bot.name,
+            color = OrcaColors.TextPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
+        if (bot.host.isNotBlank()) {
+            Text(
+                text = bot.host,
+                color = OrcaColors.TextMuted,
+                fontSize = 10.sp,
+                maxLines = 1
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Ketuk Bicara untuk mulai",
+            color = OrcaColors.TextSecondary,
+            fontSize = 11.sp,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun UserBubble(
+    message: ChatMessage,
+    onRetry: () -> Unit
+) {
+    val isFailed = message.status == SendStatus.FAILED
+    val bubbleShape = RoundedCornerShape(
+        topStart = 16.dp,
+        topEnd = 16.dp,
+        bottomStart = 16.dp,
+        bottomEnd = 4.dp
+    )
+    val borderColor = if (isFailed) OrcaColors.ErrorRed.copy(alpha = 0.75f) else OrcaColors.SubtleBorder
+
+    Box(
+        contentAlignment = Alignment.CenterEnd,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            horizontalAlignment = Alignment.End,
+            modifier = Modifier
+                .widthIn(max = 168.dp)
+                .clip(bubbleShape)
+                .background(OrcaColors.UserSurface)
+                .border(1.dp, borderColor, bubbleShape)
+                .then(
+                    if (isFailed) Modifier.clickable(onClick = onRetry) else Modifier
+                )
+                .padding(horizontal = 11.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = message.text,
+                color = OrcaColors.TextPrimary,
+                fontSize = 12.5.sp,
+                lineHeight = 16.sp
+            )
+
+            when (message.status) {
+                SendStatus.SENDING -> {
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = "Mengirim…",
+                        color = OrcaColors.TextSecondary,
+                        fontSize = 9.sp
+                    )
+                }
+
+                SendStatus.FAILED -> {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_refresh),
+                            contentDescription = "Coba lagi",
+                            tint = OrcaColors.ErrorRed,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = "Gagal • Ketuk coba lagi",
+                            color = OrcaColors.ErrorRed,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                SendStatus.SENT -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotBubble(
+    bot: BotConfig,
+    message: ChatMessage,
+    avatarVersion: Int
+) {
+    val bubbleShape = RoundedCornerShape(
+        topStart = 16.dp,
+        topEnd = 16.dp,
+        bottomStart = 4.dp,
+        bottomEnd = 16.dp
+    )
+    val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
+
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 176.dp)
+                .clip(bubbleShape)
+                .background(OrcaColors.BotSurface)
+                .border(1.dp, OrcaColors.BotBorder, bubbleShape)
+                .padding(horizontal = 11.dp, vertical = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                BotAvatar(
+                    bot = bot,
+                    size = 15.dp,
+                    avatarVersion = avatarVersion,
+                    showBorder = false
+                )
+                Text(
+                    text = bot.name,
+                    color = OrcaColors.TextSecondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Box(
+                    modifier = Modifier
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = 0.85f))
+                )
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Text(
+                text = message.text,
+                color = OrcaColors.TextPrimary,
+                fontSize = 12.5.sp,
+                lineHeight = 16.5.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun ThinkingIndicatorBubble(
+    bot: BotConfig,
+    avatarVersion: Int
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "thinking")
+    val dot1 by infiniteTransition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 500, delayMillis = 0),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "dot1"
+    )
+    val dot2 by infiniteTransition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 500, delayMillis = 150),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "dot2"
+    )
+    val dot3 by infiniteTransition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 500, delayMillis = 300),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "dot3"
+    )
+
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(OrcaColors.BotSurface)
+                .border(1.dp, OrcaColors.BotBorder, CircleShape)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
+        ) {
+            BotAvatar(
+                bot = bot,
+                size = 15.dp,
+                avatarVersion = avatarVersion,
+                showBorder = false
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .alpha(dot1)
+                        .clip(CircleShape)
+                        .background(OrcaColors.TextPrimary)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .alpha(dot2)
+                        .clip(CircleShape)
+                        .background(OrcaColors.TextPrimary)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .alpha(dot3)
+                        .clip(CircleShape)
+                        .background(OrcaColors.TextPrimary)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomVoiceActionDock(
+    onLaunchVoice: () -> Unit,
+    onOpenKeyboardSheet: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Primary dominant white voice pill
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .height(38.dp)
+                .clip(CircleShape)
+                .background(OrcaColors.PrimaryWhite)
+                .clickable(onClick = onLaunchVoice)
+                .padding(horizontal = 16.dp)
+        ) {
+            Icon(
+                painter = painterResource(id = R.drawable.ic_mic),
+                contentDescription = "Bicara",
+                tint = OrcaColors.PureBlack,
+                modifier = Modifier.size(17.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = "Bicara",
+                color = OrcaColors.PureBlack,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+
+        // Secondary compact dark circular keyboard button
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(OrcaColors.SecondaryButtonSurface)
+                .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
+                .clickable(onClick = onOpenKeyboardSheet)
+        ) {
+            Icon(
+                painter = painterResource(id = R.drawable.ic_keyboard),
+                contentDescription = "Keyboard & balasan cepat",
+                tint = OrcaColors.TextPrimary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun VoiceConfirmOverlay(
+    bot: BotConfig,
+    recognizedText: String,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OrcaColors.PureBlack.copy(alpha = 0.97f))
+            .padding(horizontal = 22.dp, vertical = 24.dp)
+    ) {
+        Text(
+            text = "Kirim ke ${bot.name}?",
+            color = OrcaColors.TextSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(OrcaColors.CardSurface)
+                .border(1.dp, OrcaColors.SubtleBorder, RoundedCornerShape(16.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = recognizedText,
+                color = OrcaColors.TextPrimary,
+                fontSize = 13.sp,
+                lineHeight = 17.sp,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(OrcaColors.SecondaryButtonSurface)
+                    .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
+                    .clickable(onClick = onCancel)
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_close),
+                    contentDescription = "Batal",
+                    tint = OrcaColors.TextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .height(40.dp)
+                    .clip(CircleShape)
+                    .background(OrcaColors.PrimaryWhite)
+                    .clickable(onClick = onConfirm)
+                    .padding(horizontal = 16.dp)
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_check),
+                    contentDescription = "Kirim",
+                    tint = OrcaColors.PureBlack,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "Kirim",
+                    color = OrcaColors.PureBlack,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}

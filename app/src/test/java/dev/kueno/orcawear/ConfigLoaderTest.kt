@@ -1,0 +1,129 @@
+package dev.kueno.orcawear
+
+import dev.kueno.orcawear.data.ConfigLoader
+import dev.kueno.orcawear.data.ConfigSource
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.File
+
+class ConfigLoaderTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `prefers external bots local json over bundled assets`() {
+        val externalFile = File(tempFolder.root, "bots.local.json").apply {
+            writeText(
+                """
+                {
+                  "ntfyBaseUrl": "https://ntfy.example.com/",
+                  "ntfyTopic": "external-topic",
+                  "ntfyToken": "secret-token",
+                  "bots": [
+                    { "id": "cola", "name": "Cola Ext", "host": "Local", "accentHex": "#38BDF8", "webhookUrl": "https://hook.ext/cola" }
+                  ]
+                }
+                """.trimIndent()
+            )
+        }
+
+        val assetLocal = """{"ntfyTopic":"asset-local","bots":[{"id":"cola","name":"Cola Asset"}]}"""
+        val assetExample = """{"ntfyTopic":"","bots":[{"id":"cola","name":"Cola Example"}]}"""
+
+        val loaded = ConfigLoader.loadFromSources(
+            externalFile = externalFile,
+            openAsset = { name ->
+                when (name) {
+                    ConfigLoader.LOCAL_CONFIG_FILENAME -> ByteArrayInputStream(assetLocal.toByteArray())
+                    ConfigLoader.EXAMPLE_CONFIG_FILENAME -> ByteArrayInputStream(assetExample.toByteArray())
+                    else -> null
+                }
+            }
+        )
+
+        assertEquals(ConfigSource.EXTERNAL_LOCAL, loaded.source)
+        assertEquals("external-topic", loaded.config.ntfyTopic)
+        assertEquals("secret-token", loaded.config.ntfyToken)
+        assertEquals("Cola Ext", loaded.config.bots.single().name)
+        assertEquals("https://hook.ext/cola", loaded.config.bots.single().webhookUrl)
+    }
+
+    @Test
+    fun `falls back to bundled local asset when external file is missing or malformed`() {
+        val malformedExternal = File(tempFolder.root, "bots.local.json").apply {
+            writeText("{ invalid json")
+        }
+        val assetLocal = """
+            {
+              "ntfyBaseUrl": "https://ntfy.sh",
+              "ntfyTopic": "bundled-topic",
+              "bots": [
+                { "id": "betmen", "name": "Betmen", "host": "VPS Dev", "accentHex": "#FBBF24", "webhookUrl": "https://hook.dev/betmen" }
+              ]
+            }
+        """.trimIndent()
+
+        val loaded = ConfigLoader.loadFromSources(
+            externalFile = malformedExternal,
+            openAsset = { name ->
+                if (name == ConfigLoader.LOCAL_CONFIG_FILENAME) {
+                    ByteArrayInputStream(assetLocal.toByteArray())
+                } else {
+                    null
+                }
+            }
+        )
+
+        assertEquals(ConfigSource.ASSET_LOCAL, loaded.source)
+        assertEquals("bundled-topic", loaded.config.ntfyTopic)
+        assertEquals("betmen", loaded.config.bots.single().id)
+    }
+
+    @Test
+    fun `falls back to bundled example asset when no local files exist`() {
+        val assetExample = """
+            {
+              "ntfyBaseUrl": "https://ntfy.sh",
+              "ntfyTopic": "",
+              "ntfyToken": "",
+              "bots": [
+                { "id": "cola", "name": "Cola", "host": "Local PC", "accentHex": "#38BDF8", "webhookUrl": "" },
+                { "id": "betmen", "name": "Betmen", "host": "VPS Dev", "accentHex": "#FBBF24", "webhookUrl": "" },
+                { "id": "cimol", "name": "Cimol", "host": "VPS Tencent", "accentHex": "#34D399", "webhookUrl": "" }
+              ]
+            }
+        """.trimIndent()
+
+        val loaded = ConfigLoader.loadFromSources(
+            externalFile = File(tempFolder.root, "does-not-exist.json"),
+            openAsset = { name ->
+                if (name == ConfigLoader.EXAMPLE_CONFIG_FILENAME) {
+                    ByteArrayInputStream(assetExample.toByteArray())
+                } else {
+                    null
+                }
+            }
+        )
+
+        assertEquals(ConfigSource.ASSET_EXAMPLE, loaded.source)
+        assertEquals(3, loaded.config.bots.size)
+        assertEquals(listOf("cola", "betmen", "cimol"), loaded.config.bots.map { it.id })
+    }
+
+    @Test
+    fun `falls back to builtin default bots when all sources fail`() {
+        val loaded = ConfigLoader.loadFromSources(
+            externalFile = null,
+            openAsset = { null }
+        )
+
+        assertEquals(ConfigSource.BUILTIN_FALLBACK, loaded.source)
+        assertTrue(loaded.config.bots.size == 3)
+        assertEquals("https://ntfy.sh", loaded.config.ntfyBaseUrl)
+    }
+}
