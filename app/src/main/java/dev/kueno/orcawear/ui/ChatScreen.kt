@@ -136,9 +136,7 @@ fun OrcaWearApp(
     onClearActiveChat: () -> Unit,
     onConfirmPendingVoice: () -> Unit,
     onCancelPendingVoice: () -> Unit,
-    onExitApp: () -> Unit,
-    speakingMessageId: String?,
-    onToggleSpeak: (messageId: String, rawText: String) -> Unit
+    onExitApp: () -> Unit
 ) {
     val layer = when {
         state.pendingVoiceConfirmText != null -> SwipeLayer.VOICE_CONFIRM
@@ -220,9 +218,7 @@ fun OrcaWearApp(
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
-                                onOpenImage = onOpenImage,
-                                speakingMessageId = speakingMessageId,
-                                onToggleSpeak = onToggleSpeak
+                                onOpenImage = onOpenImage
                             )
                         }
                     }
@@ -235,9 +231,7 @@ fun OrcaWearApp(
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
-                                onOpenImage = onOpenImage,
-                                speakingMessageId = speakingMessageId,
-                                onToggleSpeak = onToggleSpeak
+                                onOpenImage = onOpenImage
                             )
                         } else {
                             VoiceConfirmOverlay(
@@ -257,9 +251,7 @@ fun OrcaWearApp(
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
-                                onOpenImage = onOpenImage,
-                                speakingMessageId = speakingMessageId,
-                                onToggleSpeak = onToggleSpeak
+                                onOpenImage = onOpenImage
                             )
                         } else {
                             KeyboardInputSheet(
@@ -323,9 +315,7 @@ private fun ChatThreadScreen(
     onOpenBotSwitcher: () -> Unit,
     onOpenKeyboardSheet: () -> Unit,
     onRetryMessage: (String) -> Unit,
-    onOpenImage: (String, String?) -> Unit,
-    speakingMessageId: String?,
-    onToggleSpeak: (messageId: String, rawText: String) -> Unit
+    onOpenImage: (String, String?) -> Unit
 ) {
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
@@ -418,7 +408,7 @@ private fun ChatThreadScreen(
                     anchorType = ScalingLazyListAnchorType.ItemStart,
                     contentPadding = PaddingValues(
                         top = 66.dp,
-                        bottom = 88.dp,
+                        bottom = 78.dp,
                         start = 16.dp,
                         end = 16.dp
                     ),
@@ -454,9 +444,7 @@ private fun ChatThreadScreen(
                                 animateEntrance = animateEntrance,
                                 ntfyBaseUrl = state.config.ntfyBaseUrl,
                                 ntfyToken = state.config.ntfyToken,
-                                onOpenImage = onOpenImage,
-                                isSpeaking = speakingMessageId == message.id,
-                                onToggleSpeak = { onToggleSpeak(message.id, message.text) }
+                                onOpenImage = onOpenImage
                             )
                         }
                     }
@@ -771,14 +759,12 @@ private fun BotBubble(
     animateEntrance: Boolean,
     ntfyBaseUrl: String,
     ntfyToken: String,
-    onOpenImage: (String, String?) -> Unit,
-    isSpeaking: Boolean,
-    onToggleSpeak: () -> Unit
+    onOpenImage: (String, String?) -> Unit
 ) {
     val entranceModifier = rememberEntranceModifier(animateEntrance)
     val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
     val imageUrl = message.imageUrl
-    val hasSpeechText = message.text.isNotBlank()
+    val hasText = message.text.isNotBlank()
     // Parsed once per message text and remembered across recompositions, so
     // scrolling never re-runs the markdown parser.
     val parsedText = remember(message.text) { parseWatchMarkdown(message.text) }
@@ -795,13 +781,6 @@ private fun BotBubble(
                 .clip(BotBubbleShape)
                 .background(OrcaColors.BotSurface)
                 .border(1.dp, OrcaColors.BotBorder, BotBubbleShape)
-                .then(
-                    if (hasSpeechText) {
-                        Modifier.wearPressClickable(onClick = onToggleSpeak)
-                    } else {
-                        Modifier
-                    }
-                )
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -829,12 +808,6 @@ private fun BotBubble(
                         .clip(CircleShape)
                         .background(accent.copy(alpha = 0.85f))
                 )
-                if (hasSpeechText) {
-                    SpeakTogglePill(
-                        isSpeaking = isSpeaking,
-                        onClick = onToggleSpeak
-                    )
-                }
             }
 
             if (imageUrl != null) {
@@ -850,7 +823,7 @@ private fun BotBubble(
                 )
             }
 
-            if (hasSpeechText) {
+            if (hasText) {
                 Text(
                     text = parsedText,
                     color = OrcaColors.TextPrimary,
@@ -867,37 +840,6 @@ private fun BotBubble(
                 Spacer(modifier = Modifier.height(8.dp))
             }
         }
-    }
-}
-
-/**
- * Compact speaker pill on the bot bubble header: tapping it (or the bubble
- * itself) toggles text-to-speech. Highlights emerald while its message is
- * being read aloud.
- */
-@Composable
-private fun SpeakTogglePill(
-    isSpeaking: Boolean,
-    onClick: () -> Unit
-) {
-    val highlight = if (isSpeaking) OrcaColors.LiveGreen else OrcaColors.SubtleBorder
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .size(18.dp)
-            .clip(CircleShape)
-            .background(
-                if (isSpeaking) OrcaColors.LiveGreen else OrcaColors.SecondaryButtonSurface
-            )
-            .border(1.dp, highlight, CircleShape)
-            .wearPressClickable(onClick = onClick)
-    ) {
-        Icon(
-            painter = painterResource(id = R.drawable.ic_volume_up),
-            contentDescription = if (isSpeaking) "Berhenti membacakan" else "Bacakan pesan",
-            tint = if (isSpeaking) OrcaColors.PureBlack else OrcaColors.TextSecondary,
-            modifier = Modifier.size(11.dp)
-        )
     }
 }
 
