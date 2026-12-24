@@ -30,14 +30,23 @@ class MainActivity : ComponentActivity() {
 
     private var notificationPermissionRequested = false
 
+    // Bot ids locked at launch time so recognized voice / keyboard text is always
+    // dispatched to the exact bot that was active when the user tapped the button,
+    // even if the active bot changes while the system input activity is open.
+    private var voiceTargetBotId: String? = null
+    private var keyboardTargetBotId: String? = null
+
     private val voiceRecognizerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        viewModel.onExternalInputFinished()
+        val targetBotId = voiceTargetBotId
+        voiceTargetBotId = null
         if (result.resultCode == RESULT_OK) {
             val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             val spokenText = matches?.firstOrNull()?.trim().orEmpty()
             if (spokenText.isNotEmpty()) {
-                viewModel.onVoiceRecognized(spokenText)
+                viewModel.onVoiceRecognized(spokenText, targetBotId)
             }
         }
     }
@@ -45,11 +54,14 @@ class MainActivity : ComponentActivity() {
     private val remoteInputLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        viewModel.onExternalInputFinished()
+        val targetBotId = keyboardTargetBotId
+        keyboardTargetBotId = null
         if (result.resultCode == RESULT_OK) {
             val bundle = RemoteInput.getResultsFromIntent(result.data)
             val typedText = bundle?.getCharSequence(REMOTE_INPUT_KEY)?.toString()?.trim().orEmpty()
             if (typedText.isNotEmpty()) {
-                viewModel.sendMessage(text = typedText, via = "keyboard")
+                viewModel.sendMessage(text = typedText, via = "keyboard", targetBotId = targetBotId)
             }
         }
     }
@@ -155,6 +167,10 @@ class MainActivity : ComponentActivity() {
     private fun launchVoiceRecognizer() {
         val uiState = viewModel.uiState.value
         val activeBot = uiState.activeBot
+        voiceTargetBotId = activeBot.id
+        // Flag the transient external input BEFORE launching so the imminent
+        // onStop() is treated as a short transition (no FGS/socket churn).
+        viewModel.onExternalInputLaunched()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -178,6 +194,8 @@ class MainActivity : ComponentActivity() {
         try {
             voiceRecognizerLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
+            voiceTargetBotId = null
+            viewModel.onExternalInputFinished()
             Toast.makeText(
                 this,
                 "Input suara tidak tersedia, buka keyboard",
@@ -189,6 +207,8 @@ class MainActivity : ComponentActivity() {
 
     private fun launchSystemKeyboard() {
         val activeBot = viewModel.uiState.value.activeBot
+        keyboardTargetBotId = activeBot.id
+        viewModel.onExternalInputLaunched()
         val remoteInputs = listOf(
             RemoteInput.Builder(REMOTE_INPUT_KEY)
                 .setLabel("Pesan untuk ${activeBot.name}")
@@ -199,6 +219,8 @@ class MainActivity : ComponentActivity() {
         try {
             remoteInputLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
+            keyboardTargetBotId = null
+            viewModel.onExternalInputFinished()
             Toast.makeText(
                 this,
                 "Keyboard sistem tidak tersedia",

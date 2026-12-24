@@ -1,8 +1,13 @@
 package dev.kueno.orcawear.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,7 +34,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,6 +57,10 @@ import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.model.VoiceLanguage
 import dev.kueno.orcawear.ui.theme.OrcaColors
 import dev.kueno.orcawear.ui.theme.parseHexColor
+
+// Hoisted immutable shapes (previously allocated on every recomposition).
+private val SheetChipShape = RoundedCornerShape(24.dp)
+private val BotPickerRowShape = RoundedCornerShape(26.dp)
 
 @Composable
 fun BotSwitcherSheet(
@@ -129,7 +137,8 @@ fun BotSwitcherSheet(
                     messageCount = count,
                     unreadCount = unreadCount,
                     avatarVersion = avatarVersion,
-                    onClick = { onSelectBot(bot.id) }
+                    onClick = { onSelectBot(bot.id) },
+                    interactionEnabled = !isBackgroundPreview
                 )
             }
 
@@ -185,7 +194,7 @@ fun BotSwitcherSheet(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, OrcaColors.BotBorder, RoundedCornerShape(24.dp))
+                        .border(1.dp, OrcaColors.BotBorder, SheetChipShape)
                 )
             }
 
@@ -197,7 +206,8 @@ fun BotSwitcherSheet(
                         BackgroundNotifyMode.ALWAYS_ON -> "Always-On"
                         BackgroundNotifyMode.OFF -> "Mati"
                     },
-                    onClick = onCycleBackgroundNotifyMode
+                    onClick = onCycleBackgroundNotifyMode,
+                    interactionEnabled = !isBackgroundPreview
                 )
             }
 
@@ -209,7 +219,8 @@ fun BotSwitcherSheet(
                         VoiceLanguage.ID -> "Indonesia"
                         VoiceLanguage.EN -> "English"
                     },
-                    onClick = onCycleVoiceLanguage
+                    onClick = onCycleVoiceLanguage,
+                    interactionEnabled = !isBackgroundPreview
                 )
             }
 
@@ -222,17 +233,20 @@ fun BotSwitcherSheet(
                     horizontalArrangement = Arrangement.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(SheetChipShape)
                         .background(OrcaColors.CardSurface)
-                        .border(1.dp, borderColor, RoundedCornerShape(24.dp))
-                        .clickable(enabled = activeCount > 0) {
-                            if (armedClear) {
-                                armedClear = false
-                                onClearActiveChat()
-                            } else {
-                                armedClear = true
+                        .border(1.dp, borderColor, SheetChipShape)
+                        .wearPressClickable(
+                            enabled = activeCount > 0 && !isBackgroundPreview,
+                            onClick = {
+                                if (armedClear) {
+                                    armedClear = false
+                                    onClearActiveChat()
+                                } else {
+                                    armedClear = true
+                                }
                             }
-                        }
+                        )
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Icon(
@@ -266,7 +280,10 @@ fun BotSwitcherSheet(
                         .clip(CircleShape)
                         .background(OrcaColors.SecondaryButtonSurface)
                         .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
-                        .clickable { onDismiss() }
+                        .wearPressClickable(
+                            enabled = !isBackgroundPreview,
+                            onClick = onDismiss
+                        )
                 ) {
                     Icon(
                         painter = painterResource(id = R.drawable.ic_close),
@@ -284,16 +301,17 @@ fun BotSwitcherSheet(
 private fun CycleSettingChip(
     label: String,
     valueLabel: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    interactionEnabled: Boolean = true
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(SheetChipShape)
             .background(OrcaColors.CardSurface)
-            .border(1.dp, OrcaColors.BotBorder, RoundedCornerShape(24.dp))
-            .clickable(onClick = onClick)
+            .border(1.dp, OrcaColors.BotBorder, SheetChipShape)
+            .wearPressClickable(onClick = onClick, enabled = interactionEnabled)
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -330,7 +348,8 @@ private fun BotPickerRow(
     messageCount: Int,
     unreadCount: Int,
     avatarVersion: Int,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    interactionEnabled: Boolean = true
 ) {
     val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
     val borderColor = if (isSelected) accent.copy(alpha = 0.8f) else OrcaColors.BotBorder
@@ -339,10 +358,10 @@ private fun BotPickerRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(26.dp))
+            .clip(BotPickerRowShape)
             .background(if (isSelected) OrcaColors.SecondaryButtonSurface else OrcaColors.CardSurface)
-            .border(1.dp, borderColor, RoundedCornerShape(26.dp))
-            .clickable(onClick = onClick)
+            .border(1.dp, borderColor, BotPickerRowShape)
+            .wearPressClickable(onClick = onClick, enabled = interactionEnabled)
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         BotAvatar(
@@ -379,7 +398,12 @@ private fun BotPickerRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            if (unreadCount > 0) {
+            AnimatedVisibility(
+                visible = unreadCount > 0,
+                enter = fadeIn(tween(160)) + scaleIn(tween(160)),
+                exit = fadeOut(tween(120)) + scaleOut(tween(120)),
+                label = "unreadBadge"
+            ) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier

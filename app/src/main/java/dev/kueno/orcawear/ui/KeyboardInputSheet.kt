@@ -2,7 +2,6 @@ package dev.kueno.orcawear.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -47,6 +46,9 @@ private val QUICK_REPLIES = listOf(
     "Cek PR",
     "Lanjut"
 )
+
+// Hoisted immutable shape (previously allocated on every recomposition).
+private val QuickReplyShape = RoundedCornerShape(22.dp)
 
 @Composable
 fun KeyboardInputSheet(
@@ -102,7 +104,7 @@ fun KeyboardInputSheet(
                         .fillMaxWidth()
                         .clip(CircleShape)
                         .background(OrcaColors.PrimaryWhite)
-                        .clickable { onOpenSystemKeyboard() }
+                        .wearPressClickable(onClick = onOpenSystemKeyboard)
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
                     Icon(
@@ -127,10 +129,10 @@ fun KeyboardInputSheet(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(22.dp))
+                        .clip(QuickReplyShape)
                         .background(OrcaColors.SecondaryButtonSurface)
-                        .border(1.dp, OrcaColors.SubtleBorder, RoundedCornerShape(22.dp))
-                        .clickable { onQuickReply(quickText) }
+                        .border(1.dp, OrcaColors.SubtleBorder, QuickReplyShape)
+                        .wearPressClickable(onClick = { onQuickReply(quickText) })
                         .padding(horizontal = 14.dp, vertical = 9.dp)
                 ) {
                     Text(
@@ -152,7 +154,7 @@ fun KeyboardInputSheet(
                         .clip(CircleShape)
                         .background(OrcaColors.SecondaryButtonSurface)
                         .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
-                        .clickable { onDismiss() }
+                        .wearPressClickable(onClick = onDismiss)
                 ) {
                     Icon(
                         painter = painterResource(id = R.drawable.ic_close),

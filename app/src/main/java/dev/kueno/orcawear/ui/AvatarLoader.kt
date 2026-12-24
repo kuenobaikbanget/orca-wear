@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,55 +31,78 @@ import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.ui.theme.parseHexColor
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 object AvatarRepository {
     private data class CachedAvatar(
         val lastModified: Long,
+        val length: Long,
         val bitmap: ImageBitmap
     )
 
+    // Keyed by bot id; validated against the file's lastModified/length on every
+    // asynchronous load, so stale bitmaps are never served for long.
     private val cache = ConcurrentHashMap<String, CachedAvatar>()
 
-    fun loadRuntimeOverride(context: Context, botId: String): ImageBitmap? {
+    private fun avatarFile(context: Context, botId: String): File? {
         val externalDir = context.getExternalFilesDir(null) ?: return null
-        val file = File(File(externalDir, "avatars"), "${botId.lowercase()}.png")
-        if (!file.isFile || !file.canRead()) {
-            cache.remove(file.absolutePath)
-            return null
-        }
-
-        val modified = file.lastModified()
-        val cached = cache[file.absolutePath]
-        if (cached != null && cached.lastModified == modified) {
-            return cached.bitmap
-        }
-
-        val decoded = runCatching {
-            val options = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeFile(file.absolutePath, options)
-            val maxDim = maxOf(options.outWidth, options.outHeight)
-            val sampleSize = if (maxDim > 256) maxDim / 128 else 1
-            val decodeOptions = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize.coerceAtLeast(1)
-            }
-            BitmapFactory.decodeFile(file.absolutePath, decodeOptions)?.asImageBitmap()
-        }.getOrNull()
-
-        if (decoded != null) {
-            cache[file.absolutePath] = CachedAvatar(modified, decoded)
-        }
-        return decoded
+        return File(File(externalDir, "avatars"), "${botId.lowercase()}.png")
     }
+
+    /**
+     * Pure in-memory cache peek for Compose initial values — performs no disk I/O,
+     * so it is safe to call during composition on the main thread. May return a
+     * stale bitmap for one frame; [loadRuntimeOverride] revalidates asynchronously.
+     */
+    fun peekCached(botId: String): ImageBitmap? = cache[botId.lowercase()]?.bitmap
+
+    /**
+     * Loads the runtime avatar override for [botId] on [Dispatchers.IO]. Composition
+     * never performs disk I/O or bitmap decoding on the main thread. The in-memory
+     * cache is validated with the file's lastModified/length, so re-pushed avatars
+     * are picked up without any explicit cache clearing.
+     */
+    suspend fun loadRuntimeOverride(context: Context, botId: String): ImageBitmap? =
+        withContext(Dispatchers.IO) {
+            val key = botId.lowercase()
+            val file = avatarFile(context, botId)
+            if (file == null || !file.isFile || !file.canRead()) {
+                cache.remove(key)
+                return@withContext null
+            }
+
+            val modified = file.lastModified()
+            val length = file.length()
+            val cached = cache[key]
+            if (cached != null && cached.lastModified == modified && cached.length == length) {
+                return@withContext cached.bitmap
+            }
+
+            val decoded = runCatching {
+                val options = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeFile(file.absolutePath, options)
+                val maxDim = maxOf(options.outWidth, options.outHeight)
+                val sampleSize = if (maxDim > 256) maxDim / 128 else 1
+                val decodeOptions = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize.coerceAtLeast(1)
+                }
+                BitmapFactory.decodeFile(file.absolutePath, decodeOptions)?.asImageBitmap()
+            }.getOrNull()
+
+            if (decoded != null) {
+                cache[key] = CachedAvatar(modified, length, decoded)
+            } else {
+                cache.remove(key)
+            }
+            decoded
+        }
 
     fun bundledDrawableFor(botId: String): Int? = when (botId.lowercase()) {
         "cola" -> R.drawable.avatar_cola
         else -> null
-    }
-
-    fun clearCache() {
-        cache.clear()
     }
 }
 
@@ -91,12 +116,20 @@ fun BotAvatar(
 ) {
     val context = LocalContext.current
     val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
-    val runtimeBitmap = remember(bot.id, avatarVersion) {
-        AvatarRepository.loadRuntimeOverride(context, bot.id)
+    // Async load on Dispatchers.IO; the initial value is a pure in-memory cache
+    // peek, so composition never blocks on disk I/O or bitmap decoding.
+    val runtimeBitmap by produceState<ImageBitmap?>(
+        initialValue = AvatarRepository.peekCached(bot.id),
+        key1 = bot.id,
+        key2 = avatarVersion
+    ) {
+        value = AvatarRepository.loadRuntimeOverride(context, bot.id)
     }
     val bundledDrawable = remember(bot.id) {
         AvatarRepository.bundledDrawableFor(bot.id)
     }
+    // Local val so the nullable delegated state can be smart-cast below.
+    val bitmap = runtimeBitmap
 
     val containerModifier = modifier
         .size(size)
@@ -110,9 +143,9 @@ fun BotAvatar(
         )
 
     when {
-        runtimeBitmap != null -> {
+        bitmap != null -> {
             Image(
-                bitmap = runtimeBitmap,
+                bitmap = bitmap,
                 contentDescription = bot.name,
                 contentScale = ContentScale.Crop,
                 modifier = containerModifier

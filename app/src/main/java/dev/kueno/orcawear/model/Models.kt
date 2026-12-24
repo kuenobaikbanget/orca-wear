@@ -1,7 +1,9 @@
 package dev.kueno.orcawear.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
+@Immutable
 @Serializable
 data class BotConfig(
     val id: String,
@@ -12,6 +14,7 @@ data class BotConfig(
     val webhookToken: String = ""
 )
 
+@Immutable
 @Serializable
 data class AppConfig(
     val ntfyBaseUrl: String = "https://ntfy.sh",
@@ -47,6 +50,7 @@ enum class VoiceLanguage {
     EN
 }
 
+@Immutable
 @Serializable
 data class ChatMessage(
     val id: String,
@@ -60,6 +64,7 @@ data class ChatMessage(
     val errorReason: String? = null
 )
 
+@Immutable
 @Serializable
 data class AppSettings(
     val activeBotId: String = "cola",

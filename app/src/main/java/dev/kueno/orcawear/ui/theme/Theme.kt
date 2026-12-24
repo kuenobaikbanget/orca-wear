@@ -19,6 +19,7 @@ object OrcaColors {
     val TextMuted = Color(0xFF71717A)
     val ErrorRed = Color(0xFFF87171)
     val LiveGreen = Color(0xFF34D399)
+    val LiveAmber = Color(0xFFFBBF24)
     val DefaultAccent = Color(0xFF38BDF8)
 }
 

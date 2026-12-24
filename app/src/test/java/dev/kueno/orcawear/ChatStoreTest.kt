@@ -20,10 +20,28 @@ class ChatStoreTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    private fun newStore(): Pair<File, ChatStore> {
+        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
+        return file to ChatStore(file)
+    }
+
+    private fun incomingMessage(
+        id: String = "ntfy_evt1",
+        botId: String = "cola",
+        externalId: String? = "evt1",
+        text: String = "Deploy selesai"
+    ) = ChatMessage(
+        id = id,
+        botId = botId,
+        sender = MessageSender.BOT,
+        text = text,
+        timestampMs = 2_000L,
+        externalId = externalId
+    )
+
     @Test
     fun `persists messages and settings across store instances`() {
-        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
-        val store1 = ChatStore(file)
+        val (file, store1) = newStore()
 
         store1.updateSettings { it.copy(activeBotId = "betmen", voiceAutoSend = false) }
         store1.appendMessage(
@@ -52,8 +70,7 @@ class ChatStoreTest {
 
     @Test
     fun `caps per-bot history at 50 messages`() {
-        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
-        val store = ChatStore(file)
+        val (file, store) = newStore()
 
         repeat(65) { idx ->
             store.appendMessage(
@@ -75,21 +92,100 @@ class ChatStoreTest {
     }
 
     @Test
-    fun `deduplicates incoming ntfy messages by externalId even across restart and clear`() {
-        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
-        val store1 = ChatStore(file)
+    fun `recordIncomingEvent persists message, seen id, cursor and unread in a single disk write`() {
+        val (file, store) = newStore()
+        val writesBefore = store.diskWriteCount
 
-        val incoming = ChatMessage(
-            id = "ntfy_evt1",
-            botId = "cola",
-            sender = MessageSender.BOT,
-            text = "Deploy selesai",
-            timestampMs = 2_000L,
-            externalId = "evt1"
+        val inserted = store.recordIncomingEvent(
+            message = incomingMessage(),
+            eventTimeSec = 1_700_000_010L,
+            incrementUnread = true
         )
 
-        assertTrue(store1.appendIncomingIfNew(incoming))
-        assertFalse(store1.appendIncomingIfNew(incoming))
+        assertTrue(inserted)
+        assertEquals("exactly one disk write per incoming event", 1, store.diskWriteCount - writesBefore)
+
+        // Everything must be visible in-memory immediately…
+        assertEquals(1, store.getMessages("cola").size)
+        assertEquals(1_700_000_010L, store.getLastNtfyEventTimeSec())
+        assertEquals(1, store.getUnreadCounts()["cola"] ?: 0)
+
+        // …and persisted after a reload from disk.
+        val reloaded = ChatStore(file)
+        assertEquals(1, reloaded.getMessages("cola").size)
+        assertEquals("Deploy selesai", reloaded.getMessages("cola").single().text)
+        assertEquals(1_700_000_010L, reloaded.getLastNtfyEventTimeSec())
+        assertEquals(1, reloaded.getUnreadCounts()["cola"] ?: 0)
+
+        // The seen-external-id cursor must also survive the reload (dedupe after restart).
+        assertFalse(
+            reloaded.recordIncomingEvent(
+                message = incomingMessage(),
+                eventTimeSec = 1_700_000_010L,
+                incrementUnread = true
+            )
+        )
+        assertEquals(1, reloaded.getMessages("cola").size)
+        assertEquals(1, reloaded.getUnreadCounts()["cola"] ?: 0)
+    }
+
+    @Test
+    fun `recordIncomingEvent duplicate advances cursor with one write and no-ops when nothing changed`() {
+        val (_, store) = newStore()
+        store.recordIncomingEvent(
+            message = incomingMessage(),
+            eventTimeSec = 1_700_000_010L,
+            incrementUnread = true
+        )
+
+        // Duplicate with a NEWER event time: cursor still advances (single write),
+        // but no message and no unread increment.
+        var writesBefore = store.diskWriteCount
+        val insertedDuplicate = store.recordIncomingEvent(
+            message = incomingMessage(),
+            eventTimeSec = 1_700_000_020L,
+            incrementUnread = true
+        )
+        assertFalse(insertedDuplicate)
+        assertEquals(1, store.diskWriteCount - writesBefore)
+        assertEquals(1_700_000_020L, store.getLastNtfyEventTimeSec())
+        assertEquals(1, store.getMessages("cola").size)
+        assertEquals(1, store.getUnreadCounts()["cola"] ?: 0)
+
+        // Exact same duplicate again: nothing changed -> zero disk writes.
+        writesBefore = store.diskWriteCount
+        assertFalse(
+            store.recordIncomingEvent(
+                message = incomingMessage(),
+                eventTimeSec = 1_700_000_020L,
+                incrementUnread = true
+            )
+        )
+        assertEquals(0, store.diskWriteCount - writesBefore)
+    }
+
+    @Test
+    fun `recordIncomingEvent skips unread increment when message is visible in foreground`() {
+        val (_, store) = newStore()
+
+        store.recordIncomingEvent(
+            message = incomingMessage(),
+            eventTimeSec = 1_700_000_010L,
+            incrementUnread = false
+        )
+
+        assertEquals(1, store.getMessages("cola").size)
+        assertTrue(store.getUnreadCounts().isEmpty())
+    }
+
+    @Test
+    fun `recordIncomingEvent deduplicates incoming ntfy messages by externalId even across restart and clear`() {
+        val (file, store1) = newStore()
+
+        val incoming = incomingMessage()
+
+        assertTrue(store1.recordIncomingEvent(incoming, eventTimeSec = 2L, incrementUnread = false))
+        assertFalse(store1.recordIncomingEvent(incoming, eventTimeSec = 2L, incrementUnread = false))
         assertEquals(1, store1.getMessages("cola").size)
 
         // Clear chat history — seenExternalIds remains so 24h replay doesn't re-add old replies
@@ -97,19 +193,22 @@ class ChatStoreTest {
         assertTrue(store1.getMessages("cola").isEmpty())
 
         val store2 = ChatStore(file)
-        assertFalse(store2.appendIncomingIfNew(incoming))
+        assertFalse(store2.recordIncomingEvent(incoming, eventTimeSec = 2L, incrementUnread = false))
         assertTrue(store2.getMessages("cola").isEmpty())
     }
 
     @Test
     fun `tracks unread counts per bot and persists them`() {
-        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
-        val store = ChatStore(file)
+        val (file, store) = newStore()
 
         assertTrue(store.getUnreadCounts().isEmpty())
-        store.incrementUnread("cola")
-        store.incrementUnread("cola")
-        store.incrementUnread("betmen")
+        store.recordIncomingEvent(incomingMessage(id = "n1", externalId = "e1"), eventTimeSec = 1L, incrementUnread = true)
+        store.recordIncomingEvent(incomingMessage(id = "n2", externalId = "e2"), eventTimeSec = 2L, incrementUnread = true)
+        store.recordIncomingEvent(
+            incomingMessage(id = "n3", botId = "betmen", externalId = "e3"),
+            eventTimeSec = 3L,
+            incrementUnread = true
+        )
 
         assertEquals(2, store.getUnreadCounts()["cola"] ?: 0)
         assertEquals(1, store.getUnreadCounts()["betmen"] ?: 0)
@@ -124,12 +223,20 @@ class ChatStoreTest {
 
     @Test
     fun `persists last ntfy event time sec monotonically`() {
-        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
-        val store = ChatStore(file)
+        val (file, store) = newStore()
 
         assertEquals(0L, store.getLastNtfyEventTimeSec())
-        store.updateLastNtfyEventTimeSec(1_700_000_010L)
-        store.updateLastNtfyEventTimeSec(1_700_000_005L)
+        store.recordIncomingEvent(
+            incomingMessage(id = "n1", externalId = "e1"),
+            eventTimeSec = 1_700_000_010L,
+            incrementUnread = false
+        )
+        // Older event time must not move the cursor backwards.
+        store.recordIncomingEvent(
+            incomingMessage(id = "n2", externalId = "e2"),
+            eventTimeSec = 1_700_000_005L,
+            incrementUnread = false
+        )
         assertEquals(1_700_000_010L, store.getLastNtfyEventTimeSec())
 
         val reloaded = ChatStore(file)
@@ -138,8 +245,7 @@ class ChatStoreTest {
 
     @Test
     fun `stores failure error reason and clears it on retry or success`() {
-        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
-        val store = ChatStore(file)
+        val (_, store) = newStore()
 
         store.appendMessage(
             ChatMessage(

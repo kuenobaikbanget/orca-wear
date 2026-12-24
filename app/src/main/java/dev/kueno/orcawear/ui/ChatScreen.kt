@@ -1,14 +1,24 @@
 package dev.kueno.orcawear.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,16 +38,19 @@ import androidx.compose.ui.res.painterResource
 import dev.kueno.orcawear.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +77,7 @@ import dev.kueno.orcawear.model.SendStatus
 import dev.kueno.orcawear.network.NtfyConnectionState
 import dev.kueno.orcawear.ui.theme.OrcaColors
 import dev.kueno.orcawear.ui.theme.parseHexColor
+import kotlinx.coroutines.delay
 
 private enum class SwipeLayer {
     CHAT,
@@ -71,6 +85,40 @@ private enum class SwipeLayer {
     KEYBOARD,
     BOT_SWITCHER
 }
+
+// Hoisted immutable drawing objects: allocating these per recomposition would churn
+// the compiler/runtime for no benefit.
+private val UserBubbleShape = RoundedCornerShape(
+    topStart = 16.dp,
+    topEnd = 16.dp,
+    bottomStart = 16.dp,
+    bottomEnd = 4.dp
+)
+
+private val BotBubbleShape = RoundedCornerShape(
+    topStart = 16.dp,
+    topEnd = 16.dp,
+    bottomStart = 4.dp,
+    bottomEnd = 16.dp
+)
+
+private val VoiceConfirmCardShape = RoundedCornerShape(16.dp)
+
+private val TopFadeBrush = Brush.verticalGradient(
+    colors = listOf(
+        OrcaColors.PureBlack,
+        OrcaColors.PureBlack.copy(alpha = 0.88f),
+        Color.Transparent
+    )
+)
+
+private val BottomFadeBrush = Brush.verticalGradient(
+    colors = listOf(
+        Color.Transparent,
+        OrcaColors.PureBlack.copy(alpha = 0.90f),
+        OrcaColors.PureBlack
+    )
+)
 
 @Composable
 fun OrcaWearApp(
@@ -228,6 +276,39 @@ fun OrcaWearApp(
     }
 }
 
+/**
+ * Tracks which message ids genuinely just arrived so only those play the GPU-only
+ * entrance animation. The seen-set is reset per active bot and per screen
+ * composition, so rotary-scroll recycling and bot switches never replay entrances.
+ */
+@Composable
+private fun rememberNewMessageIds(activeBotId: String, messages: List<ChatMessage>): Set<String> {
+    var newIds by remember { mutableStateOf(emptySet<String>()) }
+    val seenIds = remember(activeBotId) { mutableSetOf<String>() }
+
+    LaunchedEffect(activeBotId, messages) {
+        val currentIds = messages.mapTo(HashSet()) { it.id }
+        val added = currentIds - seenIds
+        val hadSeen = seenIds.isNotEmpty()
+        seenIds.addAll(currentIds)
+        seenIds.retainAll(currentIds)
+        if (hadSeen && added.isNotEmpty()) {
+            newIds = added
+        }
+    }
+
+    // Clear the "new" marks shortly after the entrance window so items composed
+    // later (e.g. scrolled back into view) do not animate again.
+    LaunchedEffect(newIds) {
+        if (newIds.isNotEmpty()) {
+            delay(ENTRANCE_DURATION_MS + 200L)
+            newIds = emptySet()
+        }
+    }
+
+    return newIds
+}
+
 @Composable
 private fun ChatThreadScreen(
     state: ChatUiState,
@@ -238,10 +319,36 @@ private fun ChatThreadScreen(
 ) {
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
+    val animationsEnabled = rememberAnimationsEnabled()
+    val newMessageIds = rememberNewMessageIds(state.activeBotId, state.messages)
 
     val hasOverlay = state.activeSheet != ActiveSheet.NONE || state.pendingVoiceConfirmText != null
     val showThinking = state.isSending || state.isAwaitingReply
     val showFeed = state.messages.isNotEmpty() || showThinking
+
+    // Lag the thinking-indicator removal so its exit animation can play; the single
+    // Animatable drives both entrance (0->1) and exit (1->0) via graphicsLayer.
+    var thinkingVisible by remember { mutableStateOf(showThinking) }
+    val thinkingAnimation = remember { Animatable(if (showThinking) 0f else 1f) }
+    LaunchedEffect(showThinking, animationsEnabled) {
+        if (showThinking) {
+            if (animationsEnabled) {
+                thinkingAnimation.snapTo(0f)
+                thinkingVisible = true
+                thinkingAnimation.animateTo(1f, tween(durationMillis = 180))
+            } else {
+                thinkingAnimation.snapTo(1f)
+                thinkingVisible = true
+            }
+        } else if (thinkingVisible) {
+            if (animationsEnabled) {
+                thinkingAnimation.animateTo(0f, tween(durationMillis = 140))
+            } else {
+                thinkingAnimation.snapTo(0f)
+            }
+            thinkingVisible = false
+        }
+    }
 
     LaunchedEffect(hasOverlay, showFeed) {
         if (!hasOverlay && showFeed) {
@@ -303,25 +410,35 @@ private fun ChatThreadScreen(
                         )
                 ) {
                     items(items = state.messages, key = { it.id }) { message ->
+                        // Wear Compose Foundation's ScalingLazyListItemScope has no
+                        // Modifier.animateItem(); use the GPU-only fade+slide entrance
+                        // for genuinely new messages instead (no layout thrash).
+                        val animateEntrance = message.id in newMessageIds
                         if (message.sender == MessageSender.USER) {
                             UserBubble(
                                 message = message,
-                                onRetry = { onRetryMessage(message.id) }
+                                animateEntrance = animateEntrance,
+                                onRetryMessage = onRetryMessage
                             )
                         } else {
                             BotBubble(
                                 bot = state.activeBot,
                                 message = message,
-                                avatarVersion = state.avatarVersion
+                                avatarVersion = state.avatarVersion,
+                                animateEntrance = animateEntrance
                             )
                         }
                     }
 
-                    if (showThinking) {
+                    if (thinkingVisible) {
                         item(key = "thinking_indicator") {
                             ThinkingIndicatorBubble(
                                 bot = state.activeBot,
-                                avatarVersion = state.avatarVersion
+                                avatarVersion = state.avatarVersion,
+                                // Infinite pulse only while the app is truly in the
+                                // foreground and reduced motion is off.
+                                pulseEnabled = animationsEnabled && state.isAppInForeground,
+                                entranceAnimation = thinkingAnimation
                             )
                         }
                     }
@@ -334,15 +451,7 @@ private fun ChatThreadScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                OrcaColors.PureBlack,
-                                OrcaColors.PureBlack.copy(alpha = 0.88f),
-                                Color.Transparent
-                            )
-                        )
-                    )
+                    .background(TopFadeBrush)
                     .padding(top = 22.dp, bottom = 10.dp)
             ) {
                 BotSwitcherPill(
@@ -350,6 +459,7 @@ private fun ChatThreadScreen(
                     avatarVersion = state.avatarVersion,
                     ntfyState = state.ntfyState,
                     hasUnreadOthers = state.hasUnreadOtherBots,
+                    isAppInForeground = state.isAppInForeground,
                     onClick = onOpenBotSwitcher
                 )
             }
@@ -360,15 +470,7 @@ private fun ChatThreadScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                OrcaColors.PureBlack.copy(alpha = 0.90f),
-                                OrcaColors.PureBlack
-                            )
-                        )
-                    )
+                    .background(BottomFadeBrush)
                     .padding(top = 12.dp, bottom = 20.dp, start = 20.dp, end = 20.dp)
             ) {
                 BottomVoiceActionDock(
@@ -386,8 +488,10 @@ private fun BotSwitcherPill(
     avatarVersion: Int,
     ntfyState: NtfyConnectionState,
     hasUnreadOthers: Boolean,
+    isAppInForeground: Boolean,
     onClick: () -> Unit
 ) {
+    val animationsEnabled = rememberAnimationsEnabled()
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -395,32 +499,51 @@ private fun BotSwitcherPill(
             .clip(CircleShape)
             .background(OrcaColors.CardSurface)
             .border(1.dp, OrcaColors.UserSurface, CircleShape)
-            .clickable(onClick = onClick)
+            .wearPressClickable(onClick = onClick)
             .padding(start = 5.dp, end = 9.dp, top = 4.dp, bottom = 4.dp)
     ) {
-        BotAvatar(
-            bot = bot,
-            size = 20.dp,
-            avatarVersion = avatarVersion
-        )
-        Text(
-            text = bot.name,
-            color = OrcaColors.TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 88.dp)
-        )
-        if (ntfyState == NtfyConnectionState.CONNECTED) {
-            Box(
-                modifier = Modifier
-                    .size(5.dp)
-                    .clip(CircleShape)
-                    .background(OrcaColors.LiveGreen)
-            )
+        // Fast crossfade when the active bot changes.
+        AnimatedContent(
+            targetState = bot,
+            transitionSpec = {
+                if (animationsEnabled) {
+                    fadeIn(tween(160)) togetherWith fadeOut(tween(160))
+                } else {
+                    EnterTransition.None togetherWith ExitTransition.None
+                }
+            },
+            label = "botSwitcherPill"
+        ) { targetBot ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                BotAvatar(
+                    bot = targetBot,
+                    size = 20.dp,
+                    avatarVersion = avatarVersion
+                )
+                Text(
+                    text = targetBot.name,
+                    color = OrcaColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 88.dp)
+                )
+            }
         }
-        if (hasUnreadOthers) {
+        NtfyStatusDot(
+            ntfyState = ntfyState,
+            pulseEnabled = animationsEnabled && isAppInForeground
+        )
+        AnimatedVisibility(
+            visible = hasUnreadOthers,
+            enter = fadeIn(tween(160)) + scaleIn(tween(160)),
+            exit = fadeOut(tween(120)) + scaleOut(tween(120)),
+            label = "unreadDot"
+        ) {
             Box(
                 modifier = Modifier
                     .size(6.dp)
@@ -434,6 +557,59 @@ private fun BotSwitcherPill(
             tint = OrcaColors.TextSecondary,
             modifier = Modifier.size(14.dp)
         )
+    }
+}
+
+/**
+ * Live ntfy connection indicator:
+ * - CONNECTED -> crisp steady emerald dot
+ * - CONNECTING / RECONNECTING -> subtle amber pulse (graphicsLayer alpha only, and
+ *   only while the app is in the foreground with reduced motion off)
+ * - DISABLED -> hidden smoothly via AnimatedVisibility
+ */
+@Composable
+private fun NtfyStatusDot(
+    ntfyState: NtfyConnectionState,
+    pulseEnabled: Boolean
+) {
+    AnimatedVisibility(
+        visible = ntfyState != NtfyConnectionState.DISABLED,
+        enter = fadeIn(tween(160)),
+        exit = fadeOut(tween(160)),
+        label = "ntfyStatusDot"
+    ) {
+        val color = when (ntfyState) {
+            NtfyConnectionState.CONNECTED -> OrcaColors.LiveGreen
+            NtfyConnectionState.CONNECTING,
+            NtfyConnectionState.RECONNECTING -> OrcaColors.LiveAmber
+            NtfyConnectionState.DISABLED -> OrcaColors.TextMuted
+        }
+        if (pulseEnabled && ntfyState != NtfyConnectionState.CONNECTED) {
+            val transition = rememberInfiniteTransition(label = "ntfyStatusPulse")
+            val pulse = transition.animateFloat(
+                initialValue = 0.35f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 900),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "ntfyStatusPulse"
+            )
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .graphicsLayer { alpha = pulse.value }
+                    .clip(CircleShape)
+                    .background(color)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(color)
+            )
+        }
     }
 }
 
@@ -482,30 +658,29 @@ private fun EmptyBotThreadState(
 @Composable
 private fun UserBubble(
     message: ChatMessage,
-    onRetry: () -> Unit
+    animateEntrance: Boolean,
+    onRetryMessage: (String) -> Unit
 ) {
+    val entranceModifier = rememberEntranceModifier(animateEntrance)
     val isFailed = message.status == SendStatus.FAILED
-    val bubbleShape = RoundedCornerShape(
-        topStart = 16.dp,
-        topEnd = 16.dp,
-        bottomStart = 16.dp,
-        bottomEnd = 4.dp
-    )
     val borderColor = if (isFailed) OrcaColors.ErrorRed.copy(alpha = 0.75f) else OrcaColors.SubtleBorder
 
     Box(
         contentAlignment = Alignment.CenterEnd,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(entranceModifier)
     ) {
         Column(
             horizontalAlignment = Alignment.End,
             modifier = Modifier
                 .widthIn(max = 168.dp)
-                .clip(bubbleShape)
+                .clip(UserBubbleShape)
                 .background(OrcaColors.UserSurface)
-                .border(1.dp, borderColor, bubbleShape)
-                .then(
-                    if (isFailed) Modifier.clickable(onClick = onRetry) else Modifier
+                .border(1.dp, borderColor, UserBubbleShape)
+                .wearPressClickable(
+                    onClick = { onRetryMessage(message.id) },
+                    enabled = isFailed
                 )
                 .padding(horizontal = 11.dp, vertical = 8.dp)
         ) {
@@ -561,26 +736,24 @@ private fun UserBubble(
 private fun BotBubble(
     bot: BotConfig,
     message: ChatMessage,
-    avatarVersion: Int
+    avatarVersion: Int,
+    animateEntrance: Boolean
 ) {
-    val bubbleShape = RoundedCornerShape(
-        topStart = 16.dp,
-        topEnd = 16.dp,
-        bottomStart = 4.dp,
-        bottomEnd = 16.dp
-    )
+    val entranceModifier = rememberEntranceModifier(animateEntrance)
     val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
 
     Box(
         contentAlignment = Alignment.CenterStart,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(entranceModifier)
     ) {
         Column(
             modifier = Modifier
                 .widthIn(max = 176.dp)
-                .clip(bubbleShape)
+                .clip(BotBubbleShape)
                 .background(OrcaColors.BotSurface)
-                .border(1.dp, OrcaColors.BotBorder, bubbleShape)
+                .border(1.dp, OrcaColors.BotBorder, BotBubbleShape)
                 .padding(horizontal = 11.dp, vertical = 8.dp)
         ) {
             Row(
@@ -624,40 +797,19 @@ private fun BotBubble(
 @Composable
 private fun ThinkingIndicatorBubble(
     bot: BotConfig,
-    avatarVersion: Int
+    avatarVersion: Int,
+    pulseEnabled: Boolean,
+    entranceAnimation: Animatable<Float, AnimationVector1D>
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "thinking")
-    val dot1 by infiniteTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 500, delayMillis = 0),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "dot1"
-    )
-    val dot2 by infiniteTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 500, delayMillis = 150),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "dot2"
-    )
-    val dot3 by infiniteTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 500, delayMillis = 300),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "dot3"
-    )
-
     Box(
         contentAlignment = Alignment.CenterStart,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                // Read in the draw phase: entrance frames never recompose the bubble.
+                alpha = entranceAnimation.value
+                translationY = (1f - entranceAnimation.value) * 14.dp.toPx()
+            }
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -674,31 +826,73 @@ private fun ThinkingIndicatorBubble(
                 avatarVersion = avatarVersion,
                 showBorder = false
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            ThinkingDots(pulseEnabled = pulseEnabled)
+        }
+    }
+}
+
+@Composable
+private fun ThinkingDots(pulseEnabled: Boolean) {
+    if (pulseEnabled) {
+        val infiniteTransition = rememberInfiniteTransition(label = "thinking")
+        val dot1 = infiniteTransition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 500, delayMillis = 0),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "dot1"
+        )
+        val dot2 = infiniteTransition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 500, delayMillis = 150),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "dot2"
+        )
+        val dot3 = infiniteTransition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 500, delayMillis = 300),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "dot3"
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            PulsingThinkingDot(dot1)
+            PulsingThinkingDot(dot2)
+            PulsingThinkingDot(dot3)
+        }
+    } else {
+        // Reduced motion or app backgrounded: static dots, no infinite transition.
+        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            repeat(3) {
                 Box(
                     modifier = Modifier
                         .size(5.dp)
-                        .alpha(dot1)
                         .clip(CircleShape)
-                        .background(OrcaColors.TextPrimary)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .alpha(dot2)
-                        .clip(CircleShape)
-                        .background(OrcaColors.TextPrimary)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .alpha(dot3)
-                        .clip(CircleShape)
-                        .background(OrcaColors.TextPrimary)
+                        .background(OrcaColors.TextPrimary.copy(alpha = 0.85f))
                 )
             }
         }
     }
+}
+
+@Composable
+private fun PulsingThinkingDot(alphaState: State<Float>) {
+    Box(
+        modifier = Modifier
+            .size(5.dp)
+            // graphicsLayer alpha is a compositor property and the state is read in
+            // the draw phase — the bubble layout never recomposes on animation frames.
+            .graphicsLayer { alpha = alphaState.value }
+            .clip(CircleShape)
+            .background(OrcaColors.TextPrimary)
+    )
 }
 
 @Composable
@@ -718,7 +912,7 @@ private fun BottomVoiceActionDock(
                 .height(38.dp)
                 .clip(CircleShape)
                 .background(OrcaColors.PrimaryWhite)
-                .clickable(onClick = onLaunchVoice)
+                .wearPressClickable(onClick = onLaunchVoice)
                 .padding(horizontal = 16.dp)
         ) {
             Icon(
@@ -745,7 +939,7 @@ private fun BottomVoiceActionDock(
                 .clip(CircleShape)
                 .background(OrcaColors.SecondaryButtonSurface)
                 .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
-                .clickable(onClick = onOpenKeyboardSheet)
+                .wearPressClickable(onClick = onOpenKeyboardSheet)
         ) {
             Icon(
                 painter = painterResource(id = R.drawable.ic_keyboard),
@@ -764,84 +958,107 @@ private fun VoiceConfirmOverlay(
     onConfirm: () -> Unit,
     onCancel: () -> Unit
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+    val animationsEnabled = rememberAnimationsEnabled()
+    val entrance = remember { Animatable(if (animationsEnabled) 0f else 1f) }
+    LaunchedEffect(animationsEnabled) {
+        if (animationsEnabled) {
+            entrance.animateTo(1f, tween(durationMillis = 180))
+        } else {
+            entrance.snapTo(1f)
+        }
+    }
+
+    // The dim background stays static (outside the graphicsLayer) so the 0.94->1
+    // scale entrance never reveals screen edges; SwipeToDismissBox is untouched.
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(OrcaColors.PureBlack.copy(alpha = 0.97f))
-            .padding(horizontal = 22.dp, vertical = 24.dp)
     ) {
-        Text(
-            text = "Kirim ke ${bot.name}?",
-            color = OrcaColors.TextSecondary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Box(
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
             modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(OrcaColors.CardSurface)
-                .border(1.dp, OrcaColors.SubtleBorder, RoundedCornerShape(16.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = entrance.value
+                    val scale = 0.94f + 0.06f * entrance.value
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .padding(horizontal = 22.dp, vertical = 24.dp)
         ) {
             Text(
-                text = recognizedText,
-                color = OrcaColors.TextPrimary,
-                fontSize = 13.sp,
-                lineHeight = 17.sp,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
+                text = "Kirim ke ${bot.name}?",
+                color = OrcaColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
             )
-        }
-        Spacer(modifier = Modifier.height(14.dp))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+            Spacer(modifier = Modifier.height(8.dp))
             Box(
-                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(OrcaColors.SecondaryButtonSurface)
-                    .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
-                    .clickable(onClick = onCancel)
+                    .fillMaxWidth()
+                    .clip(VoiceConfirmCardShape)
+                    .background(OrcaColors.CardSurface)
+                    .border(1.dp, OrcaColors.SubtleBorder, VoiceConfirmCardShape)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_close),
-                    contentDescription = "Batal",
-                    tint = OrcaColors.TextPrimary,
-                    modifier = Modifier.size(18.dp)
+                Text(
+                    text = recognizedText,
+                    color = OrcaColors.TextPrimary,
+                    fontSize = 13.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
+            Spacer(modifier = Modifier.height(14.dp))
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .height(40.dp)
-                    .clip(CircleShape)
-                    .background(OrcaColors.PrimaryWhite)
-                    .clickable(onClick = onConfirm)
-                    .padding(horizontal = 16.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_check),
-                    contentDescription = "Kirim",
-                    tint = OrcaColors.PureBlack,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = "Kirim",
-                    color = OrcaColors.PureBlack,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(OrcaColors.SecondaryButtonSurface)
+                        .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
+                        .wearPressClickable(onClick = onCancel)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_close),
+                        contentDescription = "Batal",
+                        tint = OrcaColors.TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(CircleShape)
+                        .background(OrcaColors.PrimaryWhite)
+                        .wearPressClickable(onClick = onConfirm)
+                        .padding(horizontal = 16.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_check),
+                        contentDescription = "Kirim",
+                        tint = OrcaColors.PureBlack,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Kirim",
+                        color = OrcaColors.PureBlack,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }

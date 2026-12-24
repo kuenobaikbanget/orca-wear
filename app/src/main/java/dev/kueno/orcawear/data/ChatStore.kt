@@ -21,14 +21,14 @@ class ChatStore(
 
     private var state: PersistedStoreData = loadFromDisk()
 
+    /** Number of full JSON disk writes performed; exposed for unit tests. */
+    internal var diskWriteCount: Int = 0
+        private set
+
     fun getSettings(): AppSettings = synchronized(lock) { state.settings }
 
     fun getMessages(botId: String): List<ChatMessage> = synchronized(lock) {
         state.messagesByBot[botId].orEmpty()
-    }
-
-    fun getAllMessagesByBot(): Map<String, List<ChatMessage>> = synchronized(lock) {
-        state.messagesByBot
     }
 
     fun getMessageCounts(botIds: List<String>): Map<String, Int> = synchronized(lock) {
@@ -53,35 +53,70 @@ class ChatStore(
         updatedList
     }
 
-    fun appendIncomingIfNew(message: ChatMessage): Boolean = synchronized(lock) {
+    /**
+     * Atomically records one incoming ntfy event: appends the message (deduplicated
+     * by [ChatMessage.externalId]), updates the seen-external-id cursor, advances
+     * [PersistedStoreData.lastNtfyEventTimeSec] and increments the per-bot unread
+     * count — all in a **single** disk write.
+     *
+     * @param message the incoming bot message to append
+     * @param eventTimeSec ntfy event time (seconds); advances the stream cursor when
+     * greater than the persisted one, even for duplicate events
+     * @param incrementUnread whether to bump the unread counter for [message.botId]
+     * (only applied to newly inserted messages)
+     * @return true when the message was newly inserted, false when it was a duplicate
+     */
+    fun recordIncomingEvent(
+        message: ChatMessage,
+        eventTimeSec: Long,
+        incrementUnread: Boolean
+    ): Boolean = synchronized(lock) {
         val externalId = message.externalId
-        if (!externalId.isNullOrBlank()) {
-            if (externalId in state.seenExternalIds) {
-                return false
-            }
-            val existingInBot = state.messagesByBot[message.botId].orEmpty()
-            if (existingInBot.any { it.externalId == externalId }) {
-                return false
-            }
-        }
-
-        val current = state.messagesByBot[message.botId].orEmpty()
-        val updatedList = (current + message).takeLast(maxMessagesPerBot)
-        val updatedMap = state.messagesByBot.toMutableMap().apply {
-            put(message.botId, updatedList)
-        }
-        val updatedSeen = if (!externalId.isNullOrBlank()) {
-            (state.seenExternalIds + externalId).takeLast(maxSeenExternalIds)
+        val isDuplicate = if (!externalId.isNullOrBlank()) {
+            externalId in state.seenExternalIds ||
+                state.messagesByBot[message.botId].orEmpty().any { it.externalId == externalId }
         } else {
-            state.seenExternalIds
+            false
         }
 
-        state = state.copy(
-            messagesByBot = updatedMap,
-            seenExternalIds = updatedSeen
-        )
-        saveToDisk(state)
-        true
+        var updated = state
+        var changed = false
+
+        if (!isDuplicate) {
+            val current = updated.messagesByBot[message.botId].orEmpty()
+            val updatedList = (current + message).takeLast(maxMessagesPerBot)
+            val updatedMap = updated.messagesByBot.toMutableMap().apply {
+                put(message.botId, updatedList)
+            }
+            val updatedSeen = if (!externalId.isNullOrBlank()) {
+                (updated.seenExternalIds + externalId).takeLast(maxSeenExternalIds)
+            } else {
+                updated.seenExternalIds
+            }
+            updated = updated.copy(
+                messagesByBot = updatedMap,
+                seenExternalIds = updatedSeen
+            )
+            changed = true
+
+            if (incrementUnread) {
+                val updatedUnread = updated.unreadCountsByBot.toMutableMap().apply {
+                    put(message.botId, (get(message.botId) ?: 0) + 1)
+                }
+                updated = updated.copy(unreadCountsByBot = updatedUnread)
+            }
+        }
+
+        if (eventTimeSec > updated.lastNtfyEventTimeSec) {
+            updated = updated.copy(lastNtfyEventTimeSec = eventTimeSec)
+            changed = true
+        }
+
+        if (changed) {
+            state = updated
+            saveToDisk(state)
+        }
+        !isDuplicate
     }
 
     fun updateMessageStatus(
@@ -118,21 +153,8 @@ class ChatStore(
         saveToDisk(state)
     }
 
-    fun hasSeenExternalId(externalId: String): Boolean = synchronized(lock) {
-        externalId in state.seenExternalIds
-    }
-
     fun getUnreadCounts(): Map<String, Int> = synchronized(lock) {
         state.unreadCountsByBot
-    }
-
-    fun incrementUnread(botId: String): Int = synchronized(lock) {
-        val updated = state.unreadCountsByBot.toMutableMap().apply {
-            put(botId, (get(botId) ?: 0) + 1)
-        }
-        state = state.copy(unreadCountsByBot = updated)
-        saveToDisk(state)
-        updated[botId] ?: 0
     }
 
     fun clearUnread(botId: String) = synchronized(lock) {
@@ -147,13 +169,6 @@ class ChatStore(
 
     fun getLastNtfyEventTimeSec(): Long = synchronized(lock) {
         state.lastNtfyEventTimeSec
-    }
-
-    fun updateLastNtfyEventTimeSec(eventTimeSec: Long) = synchronized(lock) {
-        if (eventTimeSec > state.lastNtfyEventTimeSec) {
-            state = state.copy(lastNtfyEventTimeSec = eventTimeSec)
-            saveToDisk(state)
-        }
     }
 
     private fun loadFromDisk(): PersistedStoreData {
@@ -184,6 +199,7 @@ class ChatStore(
                 storageFile.writeText(encoded, Charsets.UTF_8)
                 tmpFile.delete()
             }
+            diskWriteCount++
         }
     }
 

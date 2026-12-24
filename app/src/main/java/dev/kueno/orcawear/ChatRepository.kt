@@ -67,6 +67,11 @@ class ChatRepository(private val application: Application) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // Fingerprint of the external config file as last loaded, so onStart reloads
+    // skip the disk read + state update when nothing changed. Declared before
+    // _state because loadInitialState() assigns it during _state initialization.
+    private var configFingerprint: String = ConfigLoader.configFingerprint(null)
+
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<ChatRepositoryState> = _state.asStateFlow()
 
@@ -79,8 +84,17 @@ class ChatRepository(private val application: Application) {
     private var inFlightCount = 0
     private val awaitingReplyTimeoutJobs = ConcurrentHashMap<String, Job>()
 
+    // Transient external input (system voice recognizer / RemoteInput keyboard)
+    // tracking: while set, a backgrounded MainActivity is treated as a short
+    // transition instead of a genuine leave, so the foreground-owned ntfy stream
+    // keeps running and no foreground service is started.
+    @Volatile
+    private var externalInputActive = false
+    private var pendingBackgroundJob: Job? = null
+
     private fun loadInitialState(): ChatRepositoryState {
         val loaded = ConfigLoader.load(application)
+        configFingerprint = ConfigLoader.configFingerprint(ConfigLoader.externalConfigFile(application))
         val settings = store.getSettings()
         val resolvedBotId = resolveBotId(loaded.config, settings.activeBotId)
         return ChatRepositoryState(
@@ -113,10 +127,24 @@ class ChatRepository(private val application: Application) {
             ?: current.config.bots.firstOrNull()
     }
 
+    private fun resolveBot(botId: String?): BotConfig? {
+        val current = _state.value
+        if (botId != null) {
+            current.config.bots.firstOrNull { it.id.equals(botId, ignoreCase = true) }?.let { return it }
+        }
+        return activeBot()
+    }
+
     // --- Configuration -------------------------------------------------------
 
     fun reloadConfig() {
         scope.launch {
+            val fingerprint = ConfigLoader.configFingerprint(ConfigLoader.externalConfigFile(application))
+            if (fingerprint == configFingerprint) {
+                // Nothing pushed since the last load — skip disk read + state update.
+                return@launch
+            }
+            configFingerprint = fingerprint
             val loaded = ConfigLoader.load(application)
             val current = _state.value
             val resolvedBotId = resolveBotId(loaded.config, current.activeBotId)
@@ -141,39 +169,86 @@ class ChatRepository(private val application: Application) {
 
     // --- Foreground / background lifecycle -----------------------------------
 
+    /** Called when the user taps a button that opens a system voice/keyboard activity. */
+    fun notifyExternalInputLaunched() {
+        externalInputActive = true
+        pendingBackgroundJob?.cancel()
+        pendingBackgroundJob = null
+    }
+
+    /**
+     * Called when the external voice/keyboard activity returns a result. In the normal
+     * case MainActivity has already been re-started (onStart ran first) so this is a
+     * no-op; if the input closed while we are still backgrounded (e.g. the screen was
+     * turned off mid-input), run the genuine background transition immediately.
+     */
+    fun notifyExternalInputFinished() {
+        if (!externalInputActive) return
+        externalInputActive = false
+        if (!_state.value.isAppInForeground) {
+            performBackgroundTransition()
+        }
+    }
+
     fun setAppInForeground(foreground: Boolean) {
-        _state.update { it.copy(isAppInForeground = foreground) }
         if (foreground) {
-            NtfyListenerService.stop(application)
+            externalInputActive = false
+            pendingBackgroundJob?.cancel()
+            pendingBackgroundJob = null
+            // Adopt a service-owned stream before stopping the service so the single
+            // ntfy socket survives the foreground/background transition (no reconnect).
             startForegroundStream()
+            _state.update { it.copy(isAppInForeground = true) }
+            NtfyListenerService.stop(application)
             scope.launch {
                 store.clearUnread(_state.value.activeBotId)
                 refreshStateFromStore()
             }
         } else {
-            stopActiveStream()
-            handleAppBackgrounded()
+            _state.update { it.copy(isAppInForeground = false) }
+            if (externalInputActive) {
+                // Transient backgrounding: a system voice/keyboard activity is showing.
+                // Keep the foreground-owned stream alive (no socket churn, no FGS
+                // start) and arm a safety net in case the user never returns.
+                pendingBackgroundJob?.cancel()
+                pendingBackgroundJob = scope.launch {
+                    delay(EXTERNAL_INPUT_SAFETY_MS)
+                    if (externalInputActive && !_state.value.isAppInForeground) {
+                        externalInputActive = false
+                        performBackgroundTransition()
+                    }
+                }
+            } else {
+                performBackgroundTransition()
+            }
         }
     }
 
+    private fun performBackgroundTransition() {
+        pendingBackgroundJob?.cancel()
+        pendingBackgroundJob = null
+        if (!isBackgroundServiceRequired()) {
+            // No service will take over the stream in the background — tear it down.
+            stopActiveStream()
+        }
+        handleAppBackgrounded()
+    }
+
     private fun handleAppBackgrounded() {
-        val current = _state.value
-        val mode = current.settings.backgroundNotifyMode
-        if (current.config.ntfyTopic.isBlank() || mode == BackgroundNotifyMode.OFF) {
+        if (isBackgroundServiceRequired()) {
+            NtfyListenerService.start(application)
+        } else {
             NtfyListenerService.stop(application)
-            return
         }
-        when (mode) {
-            BackgroundNotifyMode.ALWAYS_ON -> NtfyListenerService.start(application)
-            BackgroundNotifyMode.SMART_WINDOW -> {
-                if (smartWindowRemainingMs() > 0L) {
-                    NtfyListenerService.start(application)
-                } else {
-                    NtfyListenerService.stop(application)
-                }
-            }
-            BackgroundNotifyMode.OFF -> Unit
-        }
+    }
+
+    private fun isBackgroundServiceRequired(): Boolean {
+        val current = _state.value
+        return backgroundServiceRequired(
+            ntfyTopicBlank = current.config.ntfyTopic.isBlank(),
+            mode = current.settings.backgroundNotifyMode,
+            smartWindowRemainingMs = smartWindowRemainingMs()
+        )
     }
 
     fun smartWindowRemainingMs(): Long {
@@ -186,8 +261,9 @@ class ChatRepository(private val application: Application) {
     private fun markOutgoingNow() {
         val wasInBackground = !_state.value.isAppInForeground
         _state.update { it.copy(lastOutgoingAtMs = System.currentTimeMillis()) }
-        if (wasInBackground) {
-            // e.g. Direct Reply from a notification refreshes the Smart Window
+        if (wasInBackground && !externalInputActive) {
+            // e.g. Direct Reply from a notification refreshes the Smart Window.
+            // During a transient external input the armed safety job handles it.
             handleAppBackgrounded()
         }
     }
@@ -201,8 +277,12 @@ class ChatRepository(private val application: Application) {
             return
         }
         synchronized(streamLock) {
-            if (ntfyJob?.isActive == true && streamOwner == StreamOwner.FOREGROUND) return
-            ntfyJob?.cancel()
+            if (ntfyJob?.isActive == true) {
+                // Adopt the running stream (possibly service-owned): relabeling the
+                // owner keeps the single socket open across lifecycle transitions.
+                streamOwner = StreamOwner.FOREGROUND
+                return
+            }
             streamOwner = StreamOwner.FOREGROUND
             ntfyJob = scope.launch { collectNtfyStream(cfg) }
         }
@@ -216,8 +296,11 @@ class ChatRepository(private val application: Application) {
             return
         }
         synchronized(streamLock) {
-            if (ntfyJob?.isActive == true && streamOwner == StreamOwner.SERVICE) return
-            ntfyJob?.cancel()
+            if (ntfyJob?.isActive == true) {
+                // Adopt the foreground-owned stream instead of reconnecting.
+                streamOwner = StreamOwner.SERVICE
+                return
+            }
             streamOwner = StreamOwner.SERVICE
             ntfyJob = scope.launch { collectNtfyStream(cfg) }
         }
@@ -296,18 +379,18 @@ class ChatRepository(private val application: Application) {
             externalId = event.id
         )
 
-        val inserted = store.appendIncomingIfNew(incomingMessage)
-        if (event.time > 0L) {
-            store.updateLastNtfyEventTimeSec(event.time)
-        }
+        val visibleInForeground = current.isAppInForeground && targetBotId == current.activeBotId
+        // Single atomic store mutation: message + seen-id + stream cursor + unread
+        // counter are persisted in one disk write instead of up to three.
+        val inserted = store.recordIncomingEvent(
+            message = incomingMessage,
+            eventTimeSec = event.time,
+            incrementUnread = !visibleInForeground
+        )
         if (!inserted) return
 
         clearAwaitingReply(targetBotId)
 
-        val visibleInForeground = current.isAppInForeground && targetBotId == current.activeBotId
-        if (!visibleInForeground) {
-            store.incrementUnread(targetBotId)
-        }
         if (!current.isAppInForeground) {
             val bot = current.config.bots.firstOrNull { it.id == targetBotId }
             if (bot != null) {
@@ -384,11 +467,16 @@ class ChatRepository(private val application: Application) {
 
     // --- Messaging ------------------------------------------------------------
 
-    fun sendMessage(text: String, via: String) {
+    /**
+     * Sends a chat message. [targetBotId] locks the destination bot to the one that
+     * was active when the input was launched (voice/keyboard), so a bot switch while
+     * the system input activity was open cannot misdeliver the text.
+     */
+    fun sendMessage(text: String, via: String, targetBotId: String? = null) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         scope.launch {
-            val bot = activeBot() ?: return@launch
+            val bot = resolveBot(targetBotId) ?: return@launch
             val outgoing = ChatMessage(
                 id = UUID.randomUUID().toString(),
                 botId = bot.id,
@@ -406,26 +494,33 @@ class ChatRepository(private val application: Application) {
     }
 
     fun sendDirectReply(botId: String, text: String) {
+        scope.launch { sendDirectReplyAndAwait(botId, text) }
+    }
+
+    /**
+     * Suspends until the direct reply has been persisted and its webhook dispatched.
+     * Used by [NotificationReplyReceiver] together with [android.content.BroadcastReceiver.goAsync]
+     * so the broadcast process stays alive until the HTTP POST completes.
+     */
+    suspend fun sendDirectReplyAndAwait(botId: String, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        scope.launch {
-            val bot = _state.value.config.bots
-                .firstOrNull { it.id.equals(botId, ignoreCase = true) }
-                ?: return@launch
-            val outgoing = ChatMessage(
-                id = UUID.randomUUID().toString(),
-                botId = bot.id,
-                sender = MessageSender.USER,
-                text = trimmed,
-                timestampMs = System.currentTimeMillis(),
-                status = SendStatus.SENDING,
-                via = "notification"
-            )
-            store.appendMessage(outgoing)
-            markOutgoingNow()
-            refreshStateFromStore()
-            dispatchWebhook(bot, outgoing)
-        }
+        val bot = _state.value.config.bots
+            .firstOrNull { it.id.equals(botId, ignoreCase = true) }
+            ?: return
+        val outgoing = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            botId = bot.id,
+            sender = MessageSender.USER,
+            text = trimmed,
+            timestampMs = System.currentTimeMillis(),
+            status = SendStatus.SENDING,
+            via = "notification"
+        )
+        store.appendMessage(outgoing)
+        markOutgoingNow()
+        refreshStateFromStore()
+        dispatchWebhook(bot, outgoing)
     }
 
     fun retryMessage(messageId: String) {
@@ -558,9 +653,35 @@ class ChatRepository(private val application: Application) {
     companion object {
         const val SMART_WINDOW_MS = 15 * 60 * 1000L
         const val AWAITING_REPLY_TIMEOUT_MS = 90_000L
+
+        /**
+         * Upper bound for how long a transient external voice/keyboard input may keep
+         * the app in the "short transition" state before the genuine background
+         * transition (foreground service + stream handover) runs anyway. Covers the
+         * case where the user opens voice input and then turns the screen off.
+         */
+        const val EXTERNAL_INPUT_SAFETY_MS = 30_000L
+
         private const val NTFY_CURSOR_BOUNDS_SEC = 24 * 60 * 60L
         private const val MAX_ERROR_REASON_CHARS = 24
         private val HTTP_STATUS_REGEX = Regex("^HTTP (\\d{3})$")
         private val WHITESPACE_REGEX = Regex("\\s+")
+
+        /**
+         * Pure decision helper (unit-tested): whether the background
+         * [NtfyListenerService] must run for the given state.
+         */
+        internal fun backgroundServiceRequired(
+            ntfyTopicBlank: Boolean,
+            mode: BackgroundNotifyMode,
+            smartWindowRemainingMs: Long
+        ): Boolean {
+            if (ntfyTopicBlank) return false
+            return when (mode) {
+                BackgroundNotifyMode.OFF -> false
+                BackgroundNotifyMode.ALWAYS_ON -> true
+                BackgroundNotifyMode.SMART_WINDOW -> smartWindowRemainingMs > 0L
+            }
+        }
     }
 }

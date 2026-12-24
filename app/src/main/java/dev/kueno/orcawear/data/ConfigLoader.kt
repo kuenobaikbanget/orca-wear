@@ -59,14 +59,32 @@ object ConfigLoader {
     )
 
     fun load(context: Context): LoadedConfig {
-        val externalDir = context.getExternalFilesDir(null)
-        val externalFile = externalDir?.let { File(it, LOCAL_CONFIG_FILENAME) }
+        val externalFile = externalConfigFile(context)
         return loadFromSources(
             externalFile = externalFile,
             openAsset = { assetName ->
                 runCatching { context.assets.open(assetName) }.getOrNull()
             }
         )
+    }
+
+    fun externalConfigFile(context: Context): File? {
+        val externalDir = context.getExternalFilesDir(null) ?: return null
+        return File(externalDir, LOCAL_CONFIG_FILENAME)
+    }
+
+    /**
+     * Cheap change-detection fingerprint for the external config file so repeated
+     * reloads (e.g. every [android.app.Activity.onStart]) can skip the disk read and
+     * state update entirely when nothing was pushed via ADB. Bundled assets cannot
+     * change at runtime, so only the external file is fingerprinted.
+     */
+    fun configFingerprint(externalFile: File?): String {
+        return if (externalFile != null && externalFile.isFile) {
+            "${externalFile.absolutePath}:${externalFile.lastModified()}:${externalFile.length()}"
+        } else {
+            "none"
+        }
     }
 
     fun loadFromSources(

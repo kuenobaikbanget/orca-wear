@@ -150,4 +150,28 @@ class ConfigLoaderTest {
 
         assertEquals("", config.bots.single().webhookToken)
     }
+
+    @Test
+    fun `configFingerprint is stable for an unchanged file and changes when it is rewritten`() {
+        val file = File(tempFolder.root, "bots.local.json").apply {
+            writeText("""{"bots":[{"id":"cola","name":"Cola"}]}""")
+        }
+
+        val first = ConfigLoader.configFingerprint(file)
+        val second = ConfigLoader.configFingerprint(file)
+        assertEquals("unchanged file must produce an identical fingerprint", first, second)
+
+        // Rewrite with different content (different length) and a bumped mtime.
+        file.writeText("""{"bots":[{"id":"cola","name":"Cola"},{"id":"betmen","name":"Betmen"}]}""")
+        file.setLastModified(file.lastModified() + 5_000L)
+
+        val third = ConfigLoader.configFingerprint(file)
+        assertTrue("rewritten file must change the fingerprint", first != third)
+    }
+
+    @Test
+    fun `configFingerprint returns none for null or missing files`() {
+        assertEquals("none", ConfigLoader.configFingerprint(null))
+        assertEquals("none", ConfigLoader.configFingerprint(File(tempFolder.root, "missing.json")))
+    }
 }

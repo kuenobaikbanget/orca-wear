@@ -1,6 +1,7 @@
 package dev.kueno.orcawear.ui
 
 import android.app.Application
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.kueno.orcawear.OrcaWearApplication
@@ -25,6 +26,7 @@ enum class ActiveSheet {
     KEYBOARD_INPUT
 }
 
+@Immutable
 data class ChatUiState(
     val config: AppConfig = ConfigLoader.defaultFallbackConfig,
     val configSource: ConfigSource = ConfigSource.BUILTIN_FALLBACK,
@@ -34,6 +36,7 @@ data class ChatUiState(
     val unreadCountsByBot: Map<String, Int> = emptyMap(),
     val isSending: Boolean = false,
     val isAwaitingReply: Boolean = false,
+    val isAppInForeground: Boolean = false,
     val voiceAutoSend: Boolean = true,
     val backgroundNotifyMode: BackgroundNotifyMode = BackgroundNotifyMode.SMART_WINDOW,
     val voiceLanguage: VoiceLanguage = VoiceLanguage.AUTO,
@@ -64,6 +67,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private data class LocalUiState(
         val activeSheet: ActiveSheet = ActiveSheet.NONE,
         val pendingVoiceConfirmText: String? = null,
+        val pendingVoiceConfirmBotId: String? = null,
         val avatarVersion: Int = 0
     )
 
@@ -79,6 +83,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             unreadCountsByBot = repo.unreadCountsByBot,
             isSending = repo.isSending,
             isAwaitingReply = repo.awaitingReplyBotIds.contains(repo.activeBotId),
+            isAppInForeground = repo.isAppInForeground,
             voiceAutoSend = repo.settings.voiceAutoSend,
             backgroundNotifyMode = repo.settings.backgroundNotifyMode,
             voiceLanguage = repo.settings.voiceLanguage,
@@ -98,8 +103,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         repository.setAppInForeground(false)
     }
 
+    /** Marks that a system voice/keyboard activity is about to open (transient background). */
+    fun onExternalInputLaunched() {
+        repository.notifyExternalInputLaunched()
+    }
+
+    /** Marks that the system voice/keyboard activity returned (result or cancel). */
+    fun onExternalInputFinished() {
+        repository.notifyExternalInputFinished()
+    }
+
     fun reloadConfigAndAvatars() {
-        AvatarRepository.clearCache()
+        // No AvatarRepository.clearCache(): cached bitmaps are validated against
+        // file lastModified on Dispatchers.IO, so clearing here only forced
+        // redundant re-decodes on every onStart.
         repository.reloadConfig()
         _localState.update { it.copy(avatarVersion = it.avatarVersion + 1) }
     }
@@ -109,7 +126,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _localState.update { state ->
             state.copy(
                 activeSheet = if (closeSheet) ActiveSheet.NONE else state.activeSheet,
-                pendingVoiceConfirmText = null
+                pendingVoiceConfirmText = null,
+                pendingVoiceConfirmBotId = null
             )
         }
     }
@@ -138,32 +156,43 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         repository.clearActiveBotHistory()
     }
 
-    fun onVoiceRecognized(rawText: String) {
+    fun onVoiceRecognized(rawText: String, targetBotId: String? = null) {
         val text = rawText.trim()
         if (text.isEmpty()) return
 
         if (uiState.value.voiceAutoSend) {
-            sendMessage(text = text, via = "voice")
+            sendMessage(text = text, via = "voice", targetBotId = targetBotId)
         } else {
-            _localState.update { it.copy(pendingVoiceConfirmText = text) }
+            _localState.update {
+                it.copy(
+                    pendingVoiceConfirmText = text,
+                    pendingVoiceConfirmBotId = targetBotId
+                )
+            }
         }
     }
 
     fun confirmPendingVoice() {
-        val text = _localState.value.pendingVoiceConfirmText?.trim().orEmpty()
-        _localState.update { it.copy(pendingVoiceConfirmText = null) }
+        val local = _localState.value
+        val text = local.pendingVoiceConfirmText?.trim().orEmpty()
+        val targetBotId = local.pendingVoiceConfirmBotId
+        _localState.update {
+            it.copy(pendingVoiceConfirmText = null, pendingVoiceConfirmBotId = null)
+        }
         if (text.isNotEmpty()) {
-            sendMessage(text = text, via = "voice")
+            sendMessage(text = text, via = "voice", targetBotId = targetBotId)
         }
     }
 
     fun cancelPendingVoice() {
-        _localState.update { it.copy(pendingVoiceConfirmText = null) }
+        _localState.update {
+            it.copy(pendingVoiceConfirmText = null, pendingVoiceConfirmBotId = null)
+        }
     }
 
-    fun sendMessage(text: String, via: String) {
+    fun sendMessage(text: String, via: String, targetBotId: String? = null) {
         if (text.trim().isEmpty()) return
-        repository.sendMessage(text, via)
+        repository.sendMessage(text, via, targetBotId)
         _localState.update { it.copy(activeSheet = ActiveSheet.NONE) }
     }
 
