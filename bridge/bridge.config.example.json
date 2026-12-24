@@ -8,10 +8,11 @@
   "bots": {
     "cola": {
       "display_name": "Cola",
+      "bot_name": "Cola",
       "token": "change-me-cola-token",
       "mode": "orca_agent",
-      "session_id": "YOUR_ORCA_SESSION_ID",
-      "environment": "",
+      "session_id": "home",
+      "environment": "local",
       "wait_timeout_sec": 120,
       "orca_bin": "orca"
     },

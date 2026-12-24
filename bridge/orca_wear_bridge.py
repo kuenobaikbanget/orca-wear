@@ -241,18 +241,56 @@ def extract_latest_assistant_reply(read_output):
     raise RuntimeError("no assistant reply found in orca agent read output")
 
 
+def extract_home_chat_id(chats_output):
+    """Find the active Home Chat id from `orca bot chats --bot <name> --json`."""
+    data = json.loads(chats_output)
+    if isinstance(data, dict) and isinstance(data.get("result"), dict):
+        data = data["result"]
+    chats = data.get("chats") if isinstance(data, dict) else None
+    if not isinstance(chats, list):
+        raise RuntimeError("no chats list in orca bot chats output")
+
+    open_homes = [
+        c for c in chats
+        if isinstance(c, dict) and c.get("home") is True and not c.get("closed")
+    ]
+    if not open_homes:
+        raise RuntimeError("no open Home chat found for bot")
+
+    for chat in open_homes:
+        if str(chat.get("homeOf") or "").lower() == "owner" and chat.get("id"):
+            return str(chat["id"])
+    chat_id = open_homes[0].get("id")
+    if not chat_id:
+        raise RuntimeError("Home chat entry missing id")
+    return str(chat_id)
+
+
 def run_orca_agent_bot(bot_cfg, payload):
-    """Drive an Orca agent session: send -> wait -> read latest reply."""
+    """Drive an Orca agent session: (optional home lookup) -> send -> wait -> read."""
     orca_bin = str(bot_cfg.get("orca_bin") or "orca")
-    session_id = str(bot_cfg.get("session_id") or payload.get("bot") or "")
+    session_id = str(bot_cfg.get("session_id") or payload.get("bot") or "").strip()
     if not session_id:
         raise RuntimeError("orca_agent mode requires session_id")
     environment = bot_cfg.get("environment")
     wait_timeout = int(bot_cfg.get("wait_timeout_sec") or 120)
     text = str(payload.get("text") or "")
 
-    # The Orca CLI expects --environment on send, wait and read alike.
+    # The Orca CLI expects --environment on bot chats, send, wait and read alike.
     env_args = ["--environment", str(environment)] if environment else []
+
+    if session_id.lower() == "home":
+        bot_name = str(
+            bot_cfg.get("bot_name")
+            or bot_cfg.get("display_name")
+            or payload.get("bot")
+            or ""
+        ).strip()
+        if not bot_name:
+            raise RuntimeError("session_id='home' requires bot_name or display_name")
+        chats_argv = [orca_bin, "bot", "chats", "--bot", bot_name, "--json"] + env_args
+        chats_output = _run_orca(chats_argv, timeout=30)
+        session_id = extract_home_chat_id(chats_output)
 
     send_argv = [orca_bin, "agent", "send", session_id, text, "--json"] + env_args
     send_output = _run_orca(send_argv, timeout=30)

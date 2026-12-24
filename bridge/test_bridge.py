@@ -483,6 +483,26 @@ class OrcaAgentExtractionTest(unittest.TestCase):
             "Semua aman!", bridge.extract_latest_assistant_reply(json.dumps(data))
         )
 
+    def test_extract_home_chat_id_prefers_open_owner_home(self):
+        data = {
+            "id": "rpc-1",
+            "ok": True,
+            "result": {
+                "bot": "Cola",
+                "chats": [
+                    {"id": "c-work", "title": "Work", "home": False, "closed": False},
+                    {"id": "c-old-home", "title": "Home", "home": True, "homeOf": "owner", "closed": True},
+                    {"id": "c-live-home", "title": "Home", "home": True, "homeOf": "owner", "closed": False},
+                ],
+            },
+        }
+        self.assertEqual("c-live-home", bridge.extract_home_chat_id(json.dumps(data)))
+
+    def test_extract_home_chat_id_missing_raises(self):
+        data = {"ok": True, "result": {"chats": [{"id": "c1", "home": False}]}}
+        with self.assertRaises(RuntimeError):
+            bridge.extract_home_chat_id(json.dumps(data))
+
     def test_extract_prefers_newest_assistant_message(self):
         data = {
             "messages": [
@@ -619,6 +639,52 @@ class OrcaAgentRunnerTest(unittest.TestCase):
             }
             with self.assertRaises(RuntimeError):
                 bridge.run_orca_agent_bot(bot_cfg, {"bot": "cola", "text": "hi"})
+
+    def test_session_id_home_resolves_via_bot_chats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "calls.log")
+            fake_orca = os.path.join(tmp, "orca")
+            script = (
+                "#!%s\n"
+                "import json, sys\n"
+                "with open(%r, 'a', encoding='utf-8') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['bot', 'chats']:\n"
+                "    print(json.dumps({'ok': True, 'result': {'chats': [\n"
+                "        {'id': 'work-1', 'home': False, 'closed': False},\n"
+                "        {'id': 'home-99', 'home': True, 'homeOf': 'owner', 'closed': False},\n"
+                "    ]}}))\n"
+                "elif args[:2] == ['agent', 'send']:\n"
+                "    print(json.dumps({'id': 'rpc-1', 'ok': True, 'result': {'requestId': 'req-home'}}))\n"
+                "elif args[:2] == ['agent', 'wait']:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif args[:2] == ['agent', 'read']:\n"
+                "    print(json.dumps({'ok': True, 'result': {'entries': [\n"
+                "        {'kind': 'message', 'role': 'assistant', 'text': 'Halo dari Home!'}\n"
+                "    ]}}))\n"
+            ) % (sys.executable, log_path)
+            with open(fake_orca, "w", encoding="utf-8") as handle:
+                handle.write(script)
+            os.chmod(fake_orca, os.stat(fake_orca).st_mode | stat.S_IEXEC)
+
+            bot_cfg = {
+                "display_name": "Cola",
+                "mode": "orca_agent",
+                "session_id": "home",
+                "environment": "local",
+                "orca_bin": fake_orca,
+            }
+            reply = bridge.run_orca_agent_bot(bot_cfg, {"bot": "cola", "text": "ping"})
+            self.assertEqual("Halo dari Home!", reply)
+
+            with open(log_path, "r", encoding="utf-8") as handle:
+                lines = [line.strip() for line in handle if line.strip()]
+            self.assertEqual(4, len(lines))
+            self.assertIn("bot chats --bot Cola --json --environment local", lines[0])
+            self.assertIn("agent send home-99 ping --json --environment local", lines[1])
+            self.assertIn("agent wait req-home --timeout 120 --json --environment local", lines[2])
+            self.assertIn("agent read home-99 --json --environment local", lines[3])
 
 
 class MaxReplyCharsTest(unittest.TestCase):
