@@ -19,6 +19,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,6 +29,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.SwipeToDismissValue
 import androidx.wear.compose.foundation.rememberSwipeToDismissBoxState
 import androidx.wear.compose.material.SwipeToDismissBox
 import androidx.wear.compose.material.Text
@@ -255,7 +257,9 @@ fun AttachmentImagePreview(
 /**
  * Fullscreen pure-black viewer for an attachment image. Dismissible by tapping
  * the image, by the Back button (wired by the caller), or by swipe-back via its
- * own [SwipeToDismissBox] layered on top of the chat's one.
+ * own [SwipeToDismissBox] layered on top of the chat's one. During swipe-back
+ * the background slot stays transparent so the chat screen underneath shows
+ * through (dimmed only by the standard scrim) instead of an opaque black void.
  */
 @Composable
 fun FullscreenImageViewer(
@@ -266,18 +270,31 @@ fun FullscreenImageViewer(
     onDismiss: () -> Unit
 ) {
     val imageState = rememberAttachmentImageState(imageUrl, ntfyBaseUrl, ntfyToken)
+    val swipeState = rememberSwipeToDismissBoxState()
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+
+    // State-driven dismissal, same as the chat's box: the onDismissed overload
+    // snapTo(Default)s before invoking the callback, which flashed this viewer
+    // back full-screen for 1-2 frames. Staying at Dismissed keeps the foreground
+    // off-screen and the (transparent) background steady until the caller removes
+    // the viewer from composition. Fires at most once per completed swipe.
+    LaunchedEffect(swipeState.currentValue) {
+        if (swipeState.currentValue == SwipeToDismissValue.Dismissed) {
+            currentOnDismiss()
+        }
+    }
+
     SwipeToDismissBox(
-        onDismissed = onDismiss,
+        state = swipeState,
         modifier = Modifier.fillMaxSize(),
-        state = rememberSwipeToDismissBoxState(),
         hasBackground = true
     ) { isBackground ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(OrcaColors.PureBlack)
-        ) {
-            if (!isBackground) {
+        if (!isBackground) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(OrcaColors.PureBlack)
+            ) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -313,5 +330,8 @@ fun FullscreenImageViewer(
                 }
             }
         }
+        // isBackground: intentionally paints nothing — the chat foreground of the
+        // outer SwipeToDismissBox sits directly beneath this viewer in the same
+        // parent Box, so it shows through during the swipe.
     }
 }
