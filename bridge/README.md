@@ -162,7 +162,20 @@ sudo systemctl enable --now orca-wear-bridge
 systemctl status orca-wear-bridge
 ```
 
-### 3. Reverse proxy — Caddy
+### 3. Reverse proxy — Tailscale Funnel (no custom domain required)
+
+Expose the localhost bridge over public HTTPS with automatic `*.ts.net` TLS
+(the watch does **not** need Tailscale VPN):
+
+```bash
+sudo tailscale funnel --bg --https=10000 http://127.0.0.1:8788
+tailscale serve status
+```
+
+Point the watch `webhookUrl` at `https://<your-host>.<tailnet>.ts.net:10000/webhook`.
+*(Using `:10000` leaves `:443` free if you also self-host `ntfy` on the same VPS.)*
+
+### 4. Reverse proxy — Caddy
 
 Expose the bridge over HTTPS with a domain you control:
 
@@ -174,7 +187,7 @@ bridge.example.com {
 
 Point the watch `webhookUrl` at `https://bridge.example.com/webhook`.
 
-### 4. Reverse proxy — Cloudflare Tunnel
+### 5. Reverse proxy — Cloudflare Tunnel
 
 ```bash
 cloudflared tunnel login
