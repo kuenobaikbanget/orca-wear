@@ -9,6 +9,7 @@
   "max_reply_chunks": 6,
   "preserve_inline_markdown": false,
   "chunk_delay_sec": 0.35,
+  "max_concurrent_workers": 4,
   "bots": {
     "cola": {
       "display_name": "Cola",

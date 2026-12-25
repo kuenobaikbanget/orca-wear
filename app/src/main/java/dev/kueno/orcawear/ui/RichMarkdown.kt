@@ -112,10 +112,17 @@ private fun normalizeBullet(line: String): String {
 }
 
 /**
+ * Maximum nesting depth for inline markers. Bounds stack usage and cumulative
+ * substring copying on publisher-controlled text; beyond this depth the markers
+ * are appended literally instead of recursing.
+ */
+private const val MAX_INLINE_DEPTH = 8
+
+/**
  * Appends [text] to [builder], resolving inline markers (bold / italic / inline
  * code). Unbalanced markers are appended literally.
  */
-private fun appendInline(builder: AnnotatedString.Builder, text: String) {
+private fun appendInline(builder: AnnotatedString.Builder, text: String, depth: Int = 0) {
     val n = text.length
     var i = 0
     while (i < n) {
@@ -135,11 +142,11 @@ private fun appendInline(builder: AnnotatedString.Builder, text: String) {
             }
 
             c == '*' && i + 1 < n && text[i + 1] == '*' -> {
-                if (isValidOpener(text, i, markerLen = 2, requireBoundary = false)) {
+                if (depth < MAX_INLINE_DEPTH && isValidOpener(text, i, markerLen = 2, requireBoundary = false)) {
                     val close = findClosingDouble(text, i + 2, '*', requireBoundary = false)
                     if (close >= 0) {
                         val start = builder.length
-                        appendInline(builder, text.substring(i + 2, close))
+                        appendInline(builder, text.substring(i + 2, close), depth + 1)
                         builder.addStyle(BoldSpan, start, builder.length)
                         i = close + 2
                         continue
@@ -150,11 +157,11 @@ private fun appendInline(builder: AnnotatedString.Builder, text: String) {
             }
 
             c == '_' && i + 1 < n && text[i + 1] == '_' -> {
-                if (isValidOpener(text, i, markerLen = 2, requireBoundary = true)) {
+                if (depth < MAX_INLINE_DEPTH && isValidOpener(text, i, markerLen = 2, requireBoundary = true)) {
                     val close = findClosingDouble(text, i + 2, '_', requireBoundary = true)
                     if (close >= 0) {
                         val start = builder.length
-                        appendInline(builder, text.substring(i + 2, close))
+                        appendInline(builder, text.substring(i + 2, close), depth + 1)
                         builder.addStyle(BoldSpan, start, builder.length)
                         i = close + 2
                         continue
@@ -166,11 +173,11 @@ private fun appendInline(builder: AnnotatedString.Builder, text: String) {
 
             c == '*' || c == '_' -> {
                 val requireBoundary = c == '_'
-                if (isValidOpener(text, i, markerLen = 1, requireBoundary = requireBoundary)) {
+                if (depth < MAX_INLINE_DEPTH && isValidOpener(text, i, markerLen = 1, requireBoundary = requireBoundary)) {
                     val close = findClosingSingle(text, i + 1, c, requireBoundary)
                     if (close >= 0) {
                         val start = builder.length
-                        appendInline(builder, text.substring(i + 1, close))
+                        appendInline(builder, text.substring(i + 1, close), depth + 1)
                         builder.addStyle(ItalicSpan, start, builder.length)
                         i = close + 1
                         continue

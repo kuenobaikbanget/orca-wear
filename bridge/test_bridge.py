@@ -4,6 +4,7 @@
 import json
 import os
 import shlex
+import socket
 import stat
 import sys
 import tempfile
@@ -1145,6 +1146,163 @@ class ChunkedPublishEndToEndTest(unittest.TestCase):
         body = MockNtfyHandler.received[-1]["body"]
         self.assertNotIn("**", body)
         self.assertIn("bold", body)
+
+
+# ---------------------------------------------------------------------------
+# Audit hardening: bounded pre-auth reads and bounded worker concurrency
+# ---------------------------------------------------------------------------
+
+class HandlerReadTimeoutTest(unittest.TestCase):
+    """A stalled pre-auth body read must not hold its handler thread forever."""
+
+    def test_stalled_body_connection_is_closed_within_timeout(self):
+        class FastTimeoutHandler(bridge.BridgeHandler):
+            timeout = 1
+
+        config = make_config(9)  # nothing listens on port 9; no request completes
+        server, port = start_server(FastTimeoutHandler, config)
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                sock.sendall(
+                    b"POST /webhook HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Content-Length: 1000000\r\n\r\nx"
+                )
+                sock.settimeout(10)
+                started = time.monotonic()
+                closed = False
+                while time.monotonic() - started < 8:
+                    try:
+                        data = sock.recv(64)
+                    except socket.timeout:
+                        break
+                    if data == b"":
+                        closed = True
+                        break
+                self.assertTrue(closed, "server never closed the stalled connection")
+                self.assertLess(time.monotonic() - started, 8)
+            finally:
+                sock.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_well_behaved_request_still_succeeds(self):
+        config = make_config(9)
+        server, port = start_server(bridge.BridgeHandler, config)
+        try:
+            status, body = http_get("http://127.0.0.1:%d/health" % port)
+            self.assertEqual(200, status)
+            self.assertEqual({"ok": True}, body)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class WorkerConcurrencyTest(unittest.TestCase):
+    """Authenticated webhooks must not spawn unbounded concurrent workers."""
+
+    def test_max_concurrent_workers_defaults_and_validation(self):
+        self.assertEqual(
+            bridge.DEFAULT_MAX_CONCURRENT_WORKERS, bridge.max_concurrent_workers({})
+        )
+        self.assertEqual(7, bridge.max_concurrent_workers({"max_concurrent_workers": 7}))
+        self.assertEqual(
+            bridge.DEFAULT_MAX_CONCURRENT_WORKERS,
+            bridge.max_concurrent_workers({"max_concurrent_workers": "abc"}),
+        )
+        self.assertEqual(1, bridge.max_concurrent_workers({"max_concurrent_workers": 0}))
+        self.assertEqual(1, bridge.max_concurrent_workers({"max_concurrent_workers": -3}))
+
+    def test_slot_released_when_202_write_fails(self):
+        """A client that vanishes before the 202 is written must not leak a slot."""
+
+        class FailFirst202Handler(bridge.BridgeHandler):
+            failed = False
+
+            def _send_json(self, status, obj):
+                if status == 202 and not FailFirst202Handler.failed:
+                    FailFirst202Handler.failed = True
+                    raise ConnectionResetError("simulated client disconnect")
+                super()._send_json(status, obj)
+
+        MockNtfyHandler.reset()
+        ntfy_server, ntfy_port = start_server(MockNtfyHandler)
+        config = make_config(
+            ntfy_port,
+            max_concurrent_workers=1,
+            bots={
+                "cola": {
+                    "display_name": "Cola",
+                    "token": "cola-secret",
+                    "mode": "command",
+                    "argv": [sys.executable, "-c", "pass"],
+                }
+            },
+        )
+        server, port = start_server(FailFirst202Handler, config)
+        server.handle_error = lambda *args: None  # silence the expected traceback
+        base = "http://127.0.0.1:%d" % port
+        try:
+            # First POST: slot acquired, 202 write "fails", connection drops.
+            try:
+                http_post(base + "/webhook", {"bot": "cola", "text": "one"}, token="cola-secret")
+            except Exception:
+                pass
+            # Second POST: gets 202 only if the first slot was released.
+            status2, _ = http_post(
+                base + "/webhook", {"bot": "cola", "text": "two"}, token="cola-secret"
+            )
+            self.assertEqual(202, status2, "worker slot leaked when the 202 write failed")
+        finally:
+            server.shutdown()
+            server.server_close()
+            ntfy_server.shutdown()
+            ntfy_server.server_close()
+
+    def test_excess_workers_get_429_and_slot_is_released(self):
+        MockNtfyHandler.reset()
+        ntfy_server, ntfy_port = start_server(MockNtfyHandler)
+        slow_argv = [sys.executable, "-c", "import time; time.sleep(1.5)"]
+        config = make_config(
+            ntfy_port,
+            max_concurrent_workers=1,
+            bots={
+                "cola": {
+                    "display_name": "Cola",
+                    "token": "cola-secret",
+                    "mode": "command",
+                    "argv": slow_argv,
+                }
+            },
+        )
+        server, port = start_server(bridge.BridgeHandler, config)
+        base = "http://127.0.0.1:%d" % port
+        try:
+            status1, _ = http_post(
+                base + "/webhook", {"bot": "cola", "text": "one"}, token="cola-secret"
+            )
+            self.assertEqual(202, status1)
+            status2, body2 = http_post(
+                base + "/webhook", {"bot": "cola", "text": "two"}, token="cola-secret"
+            )
+            self.assertEqual(429, status2)
+            self.assertFalse(body2["ok"])
+            deadline = time.monotonic() + 15
+            status3 = None
+            while time.monotonic() < deadline:
+                time.sleep(0.2)
+                status3, _ = http_post(
+                    base + "/webhook", {"bot": "cola", "text": "three"}, token="cola-secret"
+                )
+                if status3 == 202:
+                    break
+            self.assertEqual(202, status3, "worker slot was not released after completion")
+        finally:
+            server.shutdown()
+            server.server_close()
+            ntfy_server.shutdown()
+            ntfy_server.server_close()
 
 
 if __name__ == "__main__":
