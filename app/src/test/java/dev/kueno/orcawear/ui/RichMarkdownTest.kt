@@ -144,4 +144,22 @@ class RichMarkdownTest {
         assertTrue(result.spanStyles.any { it.item.fontWeight == FontWeight.Bold })
         assertTrue(result.spanStyles.any { it.item.fontStyle == FontStyle.Italic })
     }
+
+    @Test(timeout = 10_000)
+    fun deeplyNestedMarkers_areDepthLimited() {
+        // Audit hardening: publisher-controlled text must not drive unbounded
+        // recursion (stack overflow) or quadratic substring copying. Before the
+        // depth cap this input nested ~12k deep; it must now parse quickly.
+        val input = "_*x*" + "_".repeat(50_000 - 4)
+        val result = parseWatchMarkdown(input)
+        assertTrue(result.text.length <= input.length)
+    }
+
+    @Test
+    fun nestedFormattingWithinDepthLimit_stillApplies() {
+        val result = parseWatchMarkdown("**bold _italic_ text**")
+        assertEquals("bold italic text", result.text)
+        assertTrue(result.spanStyles.any { it.item.fontWeight == FontWeight.Bold })
+        assertTrue(result.spanStyles.any { it.item.fontStyle == FontStyle.Italic })
+    }
 }
