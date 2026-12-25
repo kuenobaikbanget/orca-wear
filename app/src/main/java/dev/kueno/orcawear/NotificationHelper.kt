@@ -73,7 +73,7 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(context, CHANNEL_LISTENER_ID)
-            .setSmallIcon(R.drawable.ic_mic)
+            .setSmallIcon(R.drawable.ic_notification_orca)
             .setContentTitle("Orca Wear")
             .setContentText("Mendengarkan balasan bot…")
             .setOngoing(true)
@@ -139,7 +139,7 @@ object NotificationHelper {
         ).addRemoteInput(remoteInput).build()
 
         return NotificationCompat.Builder(context, CHANNEL_REPLIES_ID)
-            .setSmallIcon(R.drawable.ic_mic)
+            .setSmallIcon(R.drawable.ic_notification_orca)
             .setContentTitle(bot.name)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))

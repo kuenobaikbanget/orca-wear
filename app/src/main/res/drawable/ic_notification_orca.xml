@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Dorsal Echo monochrome small icon, centred at (12,12); artwork stays inside 2..22. -->
+    <group
+        android:translateX="0.736"
+        android:translateY="0.736"
+        android:scaleX="0.088"
+        android:scaleY="0.088">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M 36.68 184.77 A 170.00 170.00 0 0 1 110.00 37.00 A 9.00 9.00 0 0 1 124.50 45.00 A 98.00 98.00 0 0 0 159.49 166.42 A 186.00 186.00 0 0 0 36.68 184.77 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M 41.00 205.24 A 166.00 166.00 0 0 1 207.00 205.24 A 10.00 10.00 0 0 1 197.00 222.56 A 146.00 146.00 0 0 0 51.00 222.56 A 10.00 10.00 0 0 1 41.00 205.24 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M 150.10 68.30 A 59.00 59.00 0 0 1 186.68 116.83 A 9.00 9.00 0 0 1 168.78 118.71 A 41.00 41.00 0 0 0 143.36 84.99 A 9.00 9.00 0 0 1 150.10 68.30 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M 157.36 32.65 A 95.00 95.00 0 0 1 222.94 119.68 A 9.00 9.00 0 0 1 204.95 120.31 A 77.00 77.00 0 0 0 151.79 49.77 A 9.00 9.00 0 0 1 157.36 32.65 Z" />
+    </group>
+</vector>
