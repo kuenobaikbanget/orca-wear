@@ -26,6 +26,7 @@ DEFAULT_MAX_BYTES = 3600  # stay well under ntfy's 4096-byte inline message limi
 DEFAULT_CHUNK_DELAY_SEC = 0.35
 CONTINUATION_NOTICE = "… (lanjutan di Orca)"
 MAX_BODY_BYTES = 1_000_000
+DEFAULT_MAX_CONCURRENT_WORKERS = 4
 
 
 # ---------------------------------------------------------------------------
@@ -604,9 +605,50 @@ def process_webhook(config, payload):
 # HTTP server
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Worker concurrency bound
+# ---------------------------------------------------------------------------
+
+_slots_init_lock = threading.Lock()
+
+
+def max_concurrent_workers(config):
+    """Global cap on simultaneously running bot workers (config-overridable)."""
+    try:
+        value = int(config.get("max_concurrent_workers", DEFAULT_MAX_CONCURRENT_WORKERS))
+    except (TypeError, ValueError):
+        value = DEFAULT_MAX_CONCURRENT_WORKERS
+    return max(1, value)
+
+
+def get_worker_slots(server):
+    """Worker semaphore for this server, created lazily for legacy callers."""
+    slots = getattr(server, "worker_slots", None)
+    if slots is None:
+        with _slots_init_lock:
+            slots = getattr(server, "worker_slots", None)
+            if slots is None:
+                slots = threading.BoundedSemaphore(max_concurrent_workers(server.bridge_config))
+                server.worker_slots = slots
+    return slots
+
+
+def run_worker(config, payload, slots):
+    """Worker-thread wrapper: always release the concurrency slot when done."""
+    try:
+        process_webhook(config, payload)
+    finally:
+        slots.release()
+
+
 class BridgeHandler(BaseHTTPRequestHandler):
     server_version = "OrcaWearBridge/1.1"
     protocol_version = "HTTP/1.1"
+    # Bound every read on the connection (request line, headers, body): socketserver
+    # applies this via connection.settimeout() in setup(), so a peer that stalls
+    # holds its handler thread for at most this many seconds before the base
+    # handler logs the timeout and closes the connection.
+    timeout = 30
 
     def _send_json(self, status, obj):
         body = json.dumps(obj).encode("utf-8")
@@ -667,20 +709,32 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(401, {"ok": False, "error": "unauthorized"})
             return
 
-        normalized = {
-            "bot": bot_id,
-            "source": str(payload.get("source") or "orca-wear"),
-            "via": str(payload.get("via") or ""),
-            "text": text,
-        }
-        self._send_json(202, {"ok": True, "queued": True})
+        slots = get_worker_slots(self.server)
+        if not slots.acquire(blocking=False):
+            self._send_json(429, {"ok": False, "error": "too many concurrent workers"})
+            return
 
-        worker = threading.Thread(
-            target=process_webhook,
-            args=(config, normalized),
-            daemon=True,
-        )
-        worker.start()
+        try:
+            normalized = {
+                "bot": bot_id,
+                "source": str(payload.get("source") or "orca-wear"),
+                "via": str(payload.get("via") or ""),
+                "text": text,
+            }
+            self._send_json(202, {"ok": True, "queued": True})
+
+            worker = threading.Thread(
+                target=run_worker,
+                args=(config, normalized, slots),
+                daemon=True,
+            )
+            worker.start()
+        except Exception as exc:
+            # We still own the slot here: the worker never started (or start()
+            # failed), so release it ourselves. Once the worker is running,
+            # run_worker's finally-block owns the release.
+            slots.release()
+            sys.stderr.write("bridge: failed to queue worker: %r\n" % exc)
 
     def log_message(self, format, *args):
         sys.stderr.write(
@@ -705,6 +759,7 @@ def main(argv=None):
 
     server = ThreadingHTTPServer((host, port), BridgeHandler)
     server.bridge_config = config
+    server.worker_slots = threading.BoundedSemaphore(max_concurrent_workers(config))
     sys.stderr.write("Orca Wear bridge listening on http://%s:%d\n" % (host, port))
     try:
         server.serve_forever()

@@ -22,6 +22,7 @@ Python 3.8+ standard library only — no pip installs, no virtualenv required.
     wins over the global `webhook_token`; fails closed when no token is configured)
   - `400` — malformed JSON or missing `bot`/`text`
   - `404` — unknown bot id
+  - `429` — too many concurrent workers (see `max_concurrent_workers` below)
   - `202 {"ok": true, "queued": true}` — accepted; the bot runs asynchronously on a
     worker thread and the reply is published to ntfy with `Title: <display_name>`
 - Runner errors are published back to ntfy as a concise `Error: ...` notice so the
@@ -69,6 +70,13 @@ All of these keys can be set globally or per bot (per-bot wins):
 | `max_reply_chunks` | `6` | max bubbles per reply; overflow ends with `… (lanjutan di Orca)` |
 | `preserve_inline_markdown` | `false` | keep `**bold**` / `*italic*` / `` `code` `` for the watch renderer |
 | `chunk_delay_sec` | `0.35` | pause between chunk publishes; `0` disables it |
+
+Two more global-only keys (not per-bot):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_concurrent_workers` | `4` | max bot workers running at once; extra authenticated webhooks get `429` until a slot frees up (values `< 1` clamp to `1`) |
+| handler read timeout | `30s` | fixed in code (`BridgeHandler.timeout`); a client that stalls mid-body is disconnected instead of holding a thread forever |
 
 ## Bot runner modes
 
