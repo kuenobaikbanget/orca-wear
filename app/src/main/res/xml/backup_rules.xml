@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Android 11 (API 30) fallback: exclude webhook/ntfy credentials and chat history -->
+    <exclude domain="external" path="bots.local.json" />
+    <exclude domain="file" path="." />
+</full-backup-content>
