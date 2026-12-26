@@ -1,29 +1,73 @@
-# Orca Wear (`orca-wear`)
+<div align="center">
+  <img src="assets/logo/orca-wear-symbol-amoled.svg" alt="Orca Wear — Dorsal Echo" width="120" height="120" />
+  <h1>Orca Wear</h1>
+  <p>
+    <strong>Minimalist pure-black AMOLED voice-first chat app for Wear OS</strong><br />
+    Talk to your Orca agents or custom webhook bots directly from your wrist — no custom backend required.
+  </p>
+  <p>
+    <a href="https://github.com/kuenobaikbanget/orca-wear/releases/latest">
+      <img src="https://img.shields.io/github/v/release/kuenobaikbanget/orca-wear?style=flat-square&color=38BDF8&label=release" alt="Latest Release" />
+    </a>
+    <img src="https://img.shields.io/badge/Wear%20OS-API%2030--35-000000?style=flat-square&logo=wearos&logoColor=FFFFFF" alt="Wear OS API 30-35" />
+    <img src="https://img.shields.io/badge/Kotlin-Compose%20for%20Wear%20OS-7F52FF?style=flat-square&logo=kotlin&logoColor=FFFFFF" alt="Kotlin + Jetpack Compose" />
+    <img src="https://img.shields.io/badge/Bridge-Python%203%20stdlib-3776AB?style=flat-square&logo=python&logoColor=FFFFFF" alt="Python 3 stdlib" />
+  </p>
+  <p>
+    <a href="#features">Features</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#installation">Installation</a> ·
+    <a href="#configuration">Configuration</a> ·
+    <a href="#self-hosting-ntfy">Self-Hosting ntfy</a> ·
+    <a href="#bridge-server">Bridge Server</a>
+  </p>
+</div>
 
-Standalone Wear OS voice-first minimalist chat app (pure-black AMOLED UI, minSdk 30 / targetSdk 35) built for round AMOLED watches with rotary crown support to chat with your Orca bots or custom webhook bots without a custom backend.
+---
 
 ## Features
 
-- **Pure-black AMOLED Grok-style UI**: curved Wear OS `TimeText`, compact clickable top bot switcher pill, rotary-crown scrollable chat thread, crisp dark/zinc bubbles, and sending/thinking/retry states.
-- **Voice-First + Secondary Keyboard**:
-  - Dominant high-contrast white **`Bicara`** pill launching native Wear OS speech recognition (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`, supports Indonesian & English).
-  - Secondary dark keyboard icon button opening quick-reply chips (`Status?`, `Cek PR`, `Lanjut`) + native Wear OS system keyboard / Gboard via `RemoteInputIntentHelper`.
-- **Per-Bot Threads & Local Persistence**: separate chat histories (last 50 messages per bot) and settings (`Voice Auto-Send`, active bot) persisted locally in app `filesDir`.
-- **2-Way Messaging (Webhook + ntfy)**:
-  - **Outbound**: `POST` JSON `{"bot":"<id>","source":"orca-wear","via":"voice|keyboard","text":"<msg>"}` to each bot's `webhookUrl` (gracefully runs in demo mode if blank). Optional per-bot **`webhookToken`** is sent as `Authorization: Bearer <token>` for webhook auth.
-  - **Inbound**: NDJSON stream from `<ntfyBaseUrl>/<ntfyTopic>/json?since=24h` (optional Bearer token), routing replies by `title` to the matching bot and deduplicating by `id`. Reconnects resume from the last received event time instead of re-fetching 24h.
-- **Smart Background Notifications**: choose per-app mode in the bot switcher sheet — **`Smart 15m`** (listens for 15 minutes after each message you send), **`Always-On`**, or **`Mati`** (off). While the app is backgrounded, a foreground service (`NtfyListenerService`) keeps the single ntfy stream alive and posts high-importance reply notifications with a Wear OS **Direct Reply** action; tapping a notification opens that bot's thread. Unread badges appear on the switcher pill and bot rows.
-- **Voice Language Toggle**: `Auto` / `Indonesia` (`id-ID`) / `English` (`en-US`) sets the speech recognizer language explicitly.
-- **Awaiting-Reply Indicator**: after a successful send with ntfy configured, a "bot lagi mikir" thinking bubble shows until the reply arrives (90s auto-timeout). Failed sends show the concise reason, e.g. `Gagal (401) • Ketuk coba lagi`.
-- **Zero-Dependency Python Bridge (`bridge/`)**: optional stdlib-only server that receives the watch webhooks, runs your bots (Orca agent session or any command), formats & splits long replies into ordered chunks for the watch, and publishes them to ntfy. Hardened with 30s pre-auth read timeout and bounded worker concurrency. See [`bridge/README.md`](bridge/README.md).
-- **Rich Markdown & Image Attachments**: lightweight depth-capped (`MAX_INLINE_DEPTH = 8`) markdown renderer for bot bubbles (`**bold**`, `*italic*`, `` `code` ``, fenced code blocks, bullets) plus memory-safe ntfy image attachment previews with fullscreen viewer.
-- **Custom Bot Avatars + Initial Badges**: supports per-bot custom `128×128` PNG avatars loaded at runtime from `<externalFilesDir>/avatars/<botId>.png`, with crisp accent-colored initial badges as fallback.
-- **Wear OS Tile (`OrcaWearTileService`)**: quick-launch AMOLED pills with circular bot avatars that open directly into that bot's thread and immediately start voice input.
-- **Backup Hardening**: Android `dataExtractionRules` (API 31+) and `fullBackupContent` (API 30) exclude `bots.local.json` and local chat history (`filesDir`) from cloud backup and device-to-device transfer.
+### Watch Experience
+- **Pure-Black AMOLED UI** — Designed for round AMOLED watches (`466×466`) with curved Wear OS `TimeText`, rotary-crown scrolling, native swipe-back (`SwipeToDismissBox`), and a compact top bot-switcher pill with unread badges.
+- **Voice-First + Keyboard Fallback** — High-contrast **`Bicara`** pill launches native Wear OS speech recognition (`Auto` / `Indonesia` / `English`), paired with quick-reply chips (`Status?`, `Cek PR`, `Lanjut`) and system keyboard input (`RemoteInput`).
+- **Wear OS Tile** — Quick-launch AMOLED pills with circular bot avatars (`OrcaWearTileService`) that open straight into a bot thread and immediately trigger voice input.
+- **Rich Replies & Attachments** — Lightweight depth-capped (`MAX_INLINE_DEPTH = 8`) markdown renderer (`**bold**`, `*italic*`, `` `code` ``, fenced blocks, bullets), memory-safe `ntfy` image previews with fullscreen viewer, awaiting-reply indicator (`90s` timeout), and tap-to-retry error states.
 
-## Building
+### Messaging & Background Sync
+- **2-Way Messaging (Webhook + `ntfy`)** — Sends `POST` JSON `{"bot":"<id>","source":"orca-wear","via":"voice|keyboard","text":"<msg>"}` with optional per-bot Bearer auth (`webhookToken`), and streams replies from `<ntfyBaseUrl>/<ntfyTopic>/json` with cursor resume and ID deduplication.
+- **Smart Background Modes** — Switchable in the bot picker between **`Smart 15m`** (listens 15 minutes after each message sent), **`Always-On`**, and **`Mati`** (off). A single-stream foreground service (`NtfyListenerService`) delivers high-importance notifications with Wear OS **Direct Reply**.
+- **Per-Bot Threads & Custom Avatars** — Persists the last 50 messages per bot locally in `filesDir` and loads custom `128×128` PNG avatars from `<externalFilesDir>/avatars/<botId>.png` (with accent-colored initial fallback).
 
-> Note: Ensure `local.properties` points to your Android SDK (`sdk.dir=/path/to/Android/Sdk`) and use JDK 17–25 (e.g. Android Studio's JBR at `/opt/android-studio/jbr`).
+### Security & Bridge
+- **Backup & Token Hardening** — Excludes `bots.local.json` and local chat history from Android cloud backup and device-to-device transfer (`dataExtractionRules` / `fullBackupContent`), and only attaches the `ntfy` Bearer token when an image attachment matches `ntfyBaseUrl`.
+- **Zero-Dependency Python Bridge (`bridge/`)** — Optional stdlib-only HTTP server supporting `orca_agent` and arbitrary `command` runners, markdown pipe-table conversion, ordered `[1/N]` reply chunking, constant-time Bearer auth, `30s` pre-auth read timeout, and bounded worker concurrency.
+
+---
+
+## Architecture
+
+```text
+Wear OS Watch (app/)
+  ├── Outbound: POST <webhookUrl>  (Authorization: Bearer <webhookToken>)
+  │     └──▶ Bridge (bridge/orca_wear_bridge.py) on PC / VPS
+  │            ├── runs bot (orca_agent or command)
+  │            └── POST <ntfyBaseUrl>/<ntfyTopic>  (Authorization: Bearer <bridge-wo-token>)
+  └── Inbound:  GET  <ntfyBaseUrl>/<ntfyTopic>/json  (Authorization: Bearer <watch-ro-token>)
+                ▲
+                └── Self-hosted ntfy (recommended) or hosted ntfy.sh
+```
+
+---
+
+## Installation
+
+### Option 1: Download Prebuilt APK (Fastest)
+
+Grab the latest release APK (`~2.6 MB`, R8-minified) from [**GitHub Releases**](https://github.com/kuenobaikbanget/orca-wear/releases/latest), then sideload it over ADB (steps below).
+
+### Option 2: Build from Source
+
+> Requires Android SDK configured in `local.properties` (`sdk.dir=/path/to/Android/Sdk`) and JDK 17–25 (e.g. Android Studio's JBR at `/opt/android-studio/jbr`).
 
 ```bash
 # Run unit tests + build debug APK
@@ -33,50 +77,91 @@ JAVA_HOME=/opt/android-studio/jbr ./gradlew testDebugUnitTest assembleDebug
 JAVA_HOME=/opt/android-studio/jbr ./gradlew assembleRelease
 ```
 
-APK outputs:
-```text
-app/build/outputs/apk/debug/app-debug.apk
-app/build/outputs/apk/release/app-release-unsigned.apk
-```
+Outputs:
+- `app/build/outputs/apk/debug/app-debug.apk`
+- `app/build/outputs/apk/release/app-release-unsigned.apk`
 
-## Sideloading to a Wear OS Watch (ADB over Wi-Fi)
+### Sideload to Wear OS (ADB over Wi-Fi)
 
-1. On the watch, enable **Developer options**:
-   - **Settings → System → About → Versions** → tap **Build number** 7 times.
-2. Enable **ADB debugging** and **Wireless debugging**:
-   - **Settings → Developer options → ADB debugging** (ON)
-   - **Settings → Developer options → Wireless debugging** (ON)
-3. Connect the watch and your PC to the same Wi-Fi network.
-4. Pair once (using the pairing IP:port and 6-digit code shown on the watch):
+1. On your watch, enable **Developer options** (**Settings → System → About → Versions** → tap **Build number** 7 times).
+2. Enable **ADB debugging** and **Wireless debugging** under **Settings → Developer options**.
+3. Ensure your watch and PC are on the same Wi-Fi network, then pair once and connect:
    ```bash
-   adb pair <WATCH_IP>:<PAIRING_PORT>
-   ```
-5. Connect to the watch's debugging IP:port (shown on the Wireless debugging screen):
-   ```bash
+   adb pair <WATCH_IP>:<PAIRING_PORT>      # first time only
    adb connect <WATCH_IP>:<DEBUG_PORT>
    adb devices
    ```
-6. Install the APK (recommended: signed release build for smaller size and better performance):
+4. Install the APK (`-r` preserves chat history and permissions):
    ```bash
-   # Sign release APK (replace keystore with your own release keystore if you use one)
-   APKSIGNER=$(find ~/Android/Sdk/build-tools -name apksigner | sort -V | tail -n 1)
-   "$APKSIGNER" sign \
-     --ks ~/.android/debug.keystore \
-     --ks-key-alias androiddebugkey \
-     --ks-pass pass:android \
-     --key-pass pass:android \
-     --out /tmp/orca-wear-release-signed.apk \
-     app/build/outputs/apk/release/app-release-unsigned.apk
-   adb -s <WATCH_IP>:<DEBUG_PORT> install -r /tmp/orca-wear-release-signed.apk
-   rm -f /tmp/orca-wear-release-signed.apk
+   adb -s <WATCH_IP>:<DEBUG_PORT> install -r orca-wear-v1.1.0-release-signed.apk
    ```
-   *(Or install the debug build directly with `adb -s <WATCH_IP>:<DEBUG_PORT> install -r app/build/outputs/apk/debug/app-debug.apk`.)*
 
-## Self-Hosting `ntfy` (Recommended)
+<details>
+<summary>Signing an unsigned release APK yourself</summary>
 
-Public `https://ntfy.sh` topics without a paid reservation are world-readable and world-writable to anyone who knows the topic name. Self-hosting `ntfy` on an always-on Linux VPS gives you `auth-default-access: deny-all` and least-privilege Bearer tokens for free (RAM ~25 MB).
+```bash
+APKSIGNER=$(find ~/Android/Sdk/build-tools -name apksigner | sort -V | tail -n 1)
+"$APKSIGNER" sign \
+  --ks ~/.android/debug.keystore \
+  --ks-key-alias androiddebugkey \
+  --ks-pass pass:android \
+  --key-pass pass:android \
+  --out /tmp/orca-wear-release-signed.apk \
+  app/build/outputs/apk/release/app-release-unsigned.apk
 
-1. On your VPS, create `/home/<user>/orca-ntfy/etc/server.yml`:
+adb -s <WATCH_IP>:<DEBUG_PORT> install -r /tmp/orca-wear-release-signed.apk
+rm -f /tmp/orca-wear-release-signed.apk
+```
+*(Swap in your own release keystore if you sign builds with a dedicated key.)*
+
+</details>
+
+---
+
+## Configuration
+
+1. Copy the example config (`bots.local.json` is gitignored so tokens and URLs never get committed):
+   ```bash
+   cp bots.example.json bots.local.json
+   chmod 600 bots.local.json
+   ```
+2. Edit `bots.local.json` with your `ntfyBaseUrl`, `ntfyTopic`, read-only `ntfyToken`, and per-bot `webhookUrl` + `webhookToken`:
+   ```json
+   {
+     "ntfyBaseUrl": "https://<your-vps-hostname>",
+     "ntfyTopic": "orca-wear-your-private-topic",
+     "ntfyToken": "tk_your_watch_readonly_token",
+     "bots": [
+       { "id": "assistant", "name": "Assistant", "host": "Local PC", "accentHex": "#38BDF8", "webhookUrl": "https://<host-1>:10000/webhook", "webhookToken": "your-bot-1-token" },
+       { "id": "ops", "name": "Ops Bot", "host": "Server 1", "accentHex": "#FBBF24", "webhookUrl": "https://<host-2>:10000/webhook", "webhookToken": "your-bot-2-token" },
+       { "id": "dev", "name": "Dev Bot", "host": "Server 2", "accentHex": "#34D399", "webhookUrl": "https://<host-3>:10000/webhook", "webhookToken": "your-bot-3-token" }
+     ]
+   }
+   ```
+3. *(Optional)* Place custom `128×128` PNG avatars in `./avatars/<botId>.png` (e.g. `avatars/assistant.png`).
+4. Push config & avatars to the watch (validates JSON syntax first):
+   ```bash
+   ./scripts/push-config.sh
+   # With multiple ADB devices connected:
+   ADB_SERIAL=<WATCH_IP>:<DEBUG_PORT> ./scripts/push-config.sh
+   ```
+
+| Priority | Location | Notes |
+| :---: | :--- | :--- |
+| **1** | `/sdcard/Android/data/dev.kueno.orcawear/files/bots.local.json` | Runtime override pushed via ADB |
+| **2** | `app/src/main/assets/bots.local.json` | Optional local build-time override (gitignored) |
+| **3** | `app/src/main/assets/bots.example.json` | Bundled demo mode fallback |
+
+---
+
+## Self-Hosting `ntfy`
+
+> **Recommended:** Public `https://ntfy.sh` topics without a paid reservation are world-readable and world-writable to anyone who knows the topic name. Self-hosting `ntfy` on an always-on VPS (~25 MB RAM) gives you `auth-default-access: deny-all` and least-privilege Bearer tokens for free.
+
+<details>
+<summary>Step-by-step Docker + least-privilege token + Tailscale Funnel guide</summary>
+
+1. Create `~/orca-ntfy/etc/server.yml` on your VPS:
    ```yaml
    base-url: "https://<your-vps-hostname>"
    listen-http: ":80"
@@ -91,7 +176,7 @@ Public `https://ntfy.sh` topics without a paid reservation are world-readable an
    behind-proxy: true
    enable-login: true
    ```
-2. Start the container bound to localhost:
+2. Start `ntfy` bound to localhost:
    ```bash
    mkdir -p ~/orca-ntfy/{etc,cache,lib}
    docker run -d --name orca-ntfy --restart unless-stopped \
@@ -101,7 +186,7 @@ Public `https://ntfy.sh` topics without a paid reservation are world-readable an
      -v ~/orca-ntfy/lib:/var/lib/ntfy \
      binwiederhier/ntfy serve
    ```
-3. Create least-privilege users & tokens — **read-only** for the watch, **write-only** for your bridges:
+3. Create separate least-privilege users & tokens (**read-only** for the watch, **write-only** for bridges):
    ```bash
    TOPIC="orca-wear-$(openssl rand -hex 12)"
    docker exec -e NTFY_PASSWORD="$(openssl rand -hex 24)" orca-ntfy ntfy user add --role=user orca-watch
@@ -111,63 +196,43 @@ Public `https://ntfy.sh` topics without a paid reservation are world-readable an
    docker exec orca-ntfy ntfy token add --label="watch-ro" orca-watch
    docker exec orca-ntfy ntfy token add --label="bridge-wo" orca-bridge
    ```
-4. Expose over public HTTPS (no Tailscale VPN needed on the watch):
-   - **Tailscale Funnel** (automatic HTTPS TLS):
-     ```bash
-     sudo tailscale funnel --bg --https=443 http://127.0.0.1:2586
-     ```
-   - Or point Caddy / Nginx at `127.0.0.1:2586` on a domain you own (root path `/`).
-5. Verify before switching clients:
-   - Unauthenticated `GET`/`POST` to `https://<your-vps-hostname>/$TOPIC` returns **`403`**.
-   - `orca-watch` token can `GET` (`200`) and gets `403` on `POST`.
-   - `orca-bridge` token can `POST` (`200`) and gets `403` on `GET`.
-
-## Pushing Webhook Config & Custom Avatars
-
-1. Copy the example config (`bots.local.json` is gitignored so tokens/URLs stay local):
+4. Expose over public HTTPS (the watch does **not** need Tailscale VPN):
    ```bash
-   cp bots.example.json bots.local.json
-   chmod 600 bots.local.json
+   # Via Tailscale Funnel (automatic TLS):
+   sudo tailscale funnel --bg --https=443 http://127.0.0.1:2586
    ```
-2. Edit `bots.local.json` with your `ntfyBaseUrl`, `ntfyTopic`, read-only `ntfyToken`, and each bot's `webhookUrl` + `webhookToken`:
-   ```json
-   {
-     "ntfyBaseUrl": "https://<your-vps-hostname>",
-     "ntfyTopic": "orca-wear-your-private-topic",
-     "ntfyToken": "tk_your_watch_readonly_token",
-     "bots": [
-       { "id": "assistant", "name": "Assistant", "host": "Local PC", "accentHex": "#38BDF8", "webhookUrl": "https://<host-1>:10000/webhook", "webhookToken": "your-bot-1-token" },
-       { "id": "ops", "name": "Ops Bot", "host": "Server 1", "accentHex": "#FBBF24", "webhookUrl": "https://<host-2>:10000/webhook", "webhookToken": "your-bot-2-token" },
-       { "id": "dev", "name": "Dev Bot", "host": "Server 2", "accentHex": "#34D399", "webhookUrl": "https://<host-3>:10000/webhook", "webhookToken": "your-bot-3-token" }
-     ]
-   }
-   ```
-3. *(Optional)* Place custom `128x128` PNG avatars in `./avatars/<botId>.png` (e.g., `avatars/assistant.png`, `avatars/ops.png`).
-4. Push them to the watch (validates `bots.local.json` JSON syntax before pushing):
-   ```bash
-   ./scripts/push-config.sh
-   ```
-   *(If multiple ADB devices are connected, pass `ADB_SERIAL=<watch-ip:port> ./scripts/push-config.sh`.)*
+   *(Or reverse-proxy `127.0.0.1:2586` via Caddy/Nginx at root path `/`.)*
+5. Verify the auth matrix:
+   - Unauthenticated `GET`/`POST` to `https://<your-vps-hostname>/$TOPIC` → **`403`**
+   - `orca-watch` token: `GET` → **`200`**, `POST` → **`403`**
+   - `orca-bridge` token: `POST` → **`200`**, `GET` → **`403`**
 
-Config load priority:
-1. `/sdcard/Android/data/dev.kueno.orcawear/files/bots.local.json` (runtime override pushed via ADB)
-2. Bundled asset `app/src/main/assets/bots.local.json` (optional local build-time override, gitignored)
-3. Bundled asset `app/src/main/assets/bots.example.json` (demo mode)
+</details>
 
-## Bridge Server (`bridge/`)
+---
 
-Optional zero-dependency Python 3 server that receives the watch's webhooks, runs your bots, and publishes replies to ntfy:
+## Bridge Server
+
+Optional zero-dependency Python 3 server (`bridge/`) that receives watch webhooks, executes bots (`orca_agent` or any `command`), cleans & splits replies for small watch screens, and publishes them to `ntfy`.
 
 ```bash
 cd bridge
 cp bridge.config.example.json bridge.config.json   # set tokens, ntfy_base_url, ntfy_topic, ntfy_token, bots
 chmod 600 bridge.config.json
-python3 orca_wear_bridge.py                        # http://127.0.0.1:8788
-python3 -m unittest discover -s bridge -v          # run its test suite
+python3 orca_wear_bridge.py                        # listens on http://127.0.0.1:8788
+python3 -m unittest discover -s bridge -v          # run unit tests
 ```
 
-Supports two runner modes per bot: `orca_agent` (drives `orca agent send/wait/read`) and `command` (any argv/shell command, text on stdin, reply on stdout). Includes systemd unit examples plus Tailscale Funnel, Caddy & Cloudflare Tunnel reverse-proxy guides — see [`bridge/README.md`](bridge/README.md).
+> **Note:** The bridge loads `bridge.config.json` once at startup. Always restart the service on every host after updating code or rotating tokens.
 
-> **Note:** The bridge loads `bridge.config.json` once at startup. Always restart the bridge service on every host after updating code or rotating any webhook/ntfy token.
+See [`bridge/README.md`](bridge/README.md) for systemd, Tailscale Funnel, Caddy, and Cloudflare Tunnel setup guides.
 
-For agent-oriented operational instructions and repo invariants, see [`AGENTS.md`](AGENTS.md).
+---
+
+## Project Layout & Docs
+
+- [`app/`](app/) — Wear OS Kotlin + Jetpack Compose application
+- [`bridge/`](bridge/) — Zero-dependency Python 3 webhook-to-ntfy bridge ([docs](bridge/README.md))
+- [`assets/logo/`](assets/logo/) — Dorsal Echo vector brand marks (AMOLED badge, monochrome white & black)
+- [`scripts/push-config.sh`](scripts/push-config.sh) — JSON validator + ADB config/avatar push helper
+- [`AGENTS.md`](AGENTS.md) — Operational guide, verification commands, and security invariants
