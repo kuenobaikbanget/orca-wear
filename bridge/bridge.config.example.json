@@ -11,10 +11,10 @@
   "chunk_delay_sec": 0.35,
   "max_concurrent_workers": 4,
   "bots": {
-    "cola": {
-      "display_name": "Cola",
-      "bot_name": "Cola",
-      "token": "change-me-cola-token",
+    "assistant": {
+      "display_name": "Assistant",
+      "bot_name": "Assistant",
+      "token": "change-me-bot-token",
       "mode": "orca_agent",
       "session_id": "home",
       "environment": "local",
@@ -24,16 +24,16 @@
       "max_reply_chunks": 8,
       "preserve_inline_markdown": true
     },
-    "betmen": {
-      "display_name": "Betmen",
+    "ops": {
+      "display_name": "Ops Bot",
       "mode": "command",
-      "argv": ["/opt/orca-bots/betmen.sh"],
+      "argv": ["/opt/orca-bots/ops.sh"],
       "timeout_sec": 120
     },
-    "cimol": {
-      "display_name": "Cimol",
+    "dev": {
+      "display_name": "Dev Bot",
       "mode": "command",
-      "command": "/opt/orca-bots/cimol.sh --fast",
+      "command": "/opt/orca-bots/dev.sh --fast",
       "timeout_sec": 60,
       "chunk_delay_sec": 0
     }

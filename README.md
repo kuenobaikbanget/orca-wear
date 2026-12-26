@@ -1,6 +1,6 @@
 # Orca Wear (`orca-wear`)
 
-Standalone Wear OS 5 voice-first minimalist chat app (Grok-style pure-black AMOLED UI) built for **Xiaomi Watch 2 Pro** (46mm round AMOLED 466×466, rotary crown) to chat with your Orca bots (**Cola**, **Betmen**, **Cimol**) without a custom backend.
+Standalone Wear OS voice-first minimalist chat app (pure-black AMOLED UI, minSdk 30 / targetSdk 35) built for round AMOLED watches with rotary crown support to chat with your Orca bots or custom webhook bots without a custom backend.
 
 ## Features
 
@@ -17,7 +17,7 @@ Standalone Wear OS 5 voice-first minimalist chat app (Grok-style pure-black AMOL
 - **Awaiting-Reply Indicator**: after a successful send with ntfy configured, a "bot lagi mikir" thinking bubble shows until the reply arrives (90s auto-timeout). Failed sends show the concise reason, e.g. `Gagal (401) • Ketuk coba lagi`.
 - **Zero-Dependency Python Bridge (`bridge/`)**: optional stdlib-only server that receives the watch webhooks, runs your bots (Orca agent session or any command), formats & splits long replies into ordered chunks for the watch, and publishes them to ntfy. Hardened with 30s pre-auth read timeout and bounded worker concurrency. See [`bridge/README.md`](bridge/README.md).
 - **Rich Markdown & Image Attachments**: lightweight depth-capped (`MAX_INLINE_DEPTH = 8`) markdown renderer for bot bubbles (`**bold**`, `*italic*`, `` `code` ``, fenced code blocks, bullets) plus memory-safe ntfy image attachment previews with fullscreen viewer.
-- **Real Bot Avatars + Runtime Overrides**: bundled 128×128 `avatar_cola.png`, crisp initial badges for `betmen` (`#FBBF24`) & `cimol` (`#34D399`), plus runtime PNG overrides loaded from `<externalFilesDir>/avatars/<botId>.png`.
+- **Custom Bot Avatars + Initial Badges**: supports per-bot custom `128×128` PNG avatars loaded at runtime from `<externalFilesDir>/avatars/<botId>.png`, with crisp accent-colored initial badges as fallback.
 - **Wear OS Tile (`OrcaWearTileService`)**: quick-launch AMOLED pills with circular bot avatars that open directly into that bot's thread and immediately start voice input.
 - **Backup Hardening**: Android `dataExtractionRules` (API 31+) and `fullBackupContent` (API 30) exclude `bots.local.json` and local chat history (`filesDir`) from cloud backup and device-to-device transfer.
 
@@ -39,7 +39,7 @@ app/build/outputs/apk/debug/app-debug.apk
 app/build/outputs/apk/release/app-release-unsigned.apk
 ```
 
-## Sideloading to Xiaomi Watch 2 Pro (ADB over Wi-Fi)
+## Sideloading to a Wear OS Watch (ADB over Wi-Fi)
 
 1. On the watch, enable **Developer options**:
    - **Settings → System → About → Versions** → tap **Build number** 7 times.
@@ -136,13 +136,13 @@ Public `https://ntfy.sh` topics without a paid reservation are world-readable an
      "ntfyTopic": "orca-wear-your-private-topic",
      "ntfyToken": "tk_your_watch_readonly_token",
      "bots": [
-       { "id": "cola", "name": "Cola", "host": "Local PC", "accentHex": "#38BDF8", "webhookUrl": "https://<pc-host>:10000/webhook", "webhookToken": "your-cola-token" },
-       { "id": "betmen", "name": "Betmen", "host": "VPS Dev", "accentHex": "#FBBF24", "webhookUrl": "https://<vps1-host>:10000/webhook", "webhookToken": "your-betmen-token" },
-       { "id": "cimol", "name": "Cimol", "host": "VPS Tencent", "accentHex": "#34D399", "webhookUrl": "https://<vps2-host>:10000/webhook", "webhookToken": "your-cimol-token" }
+       { "id": "assistant", "name": "Assistant", "host": "Local PC", "accentHex": "#38BDF8", "webhookUrl": "https://<host-1>:10000/webhook", "webhookToken": "your-bot-1-token" },
+       { "id": "ops", "name": "Ops Bot", "host": "Server 1", "accentHex": "#FBBF24", "webhookUrl": "https://<host-2>:10000/webhook", "webhookToken": "your-bot-2-token" },
+       { "id": "dev", "name": "Dev Bot", "host": "Server 2", "accentHex": "#34D399", "webhookUrl": "https://<host-3>:10000/webhook", "webhookToken": "your-bot-3-token" }
      ]
    }
    ```
-3. *(Optional)* Place custom `128x128` PNG avatars in `./avatars/<botId>.png` (e.g., `avatars/betmen.png`, `avatars/cimol.png`).
+3. *(Optional)* Place custom `128x128` PNG avatars in `./avatars/<botId>.png` (e.g., `avatars/assistant.png`, `avatars/ops.png`).
 4. Push them to the watch (validates `bots.local.json` JSON syntax before pushing):
    ```bash
    ./scripts/push-config.sh

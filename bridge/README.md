@@ -82,7 +82,7 @@ Two more global-only keys (not per-bot):
 
 ### `orca_agent`
 
-Drives an [Orca](https://github.com/kuenobaikbanget) agent session:
+Drives an Orca agent session:
 
 ```text
 orca agent send <sessionId> <text> --json [--environment <env>]
@@ -91,8 +91,8 @@ orca agent read <sessionId> --json     # latest assistant message = reply
 ```
 
 ```json
-"cola": {
-  "display_name": "Cola",
+"assistant": {
+  "display_name": "Assistant",
   "token": "per-bot-token",
   "mode": "orca_agent",
   "session_id": "YOUR_ORCA_SESSION_ID",
@@ -109,10 +109,10 @@ Runs any command. The text arrives on **stdin** and the reply is read from
 `ORCA_SOURCE`.
 
 ```json
-"betmen": {
-  "display_name": "Betmen",
+"ops": {
+  "display_name": "Ops Bot",
   "mode": "command",
-  "argv": ["/opt/orca-bots/betmen.sh"],
+  "argv": ["/opt/orca-bots/ops.sh"],
   "timeout_sec": 120
 }
 ```
@@ -120,10 +120,10 @@ Runs any command. The text arrives on **stdin** and the reply is read from
 or a shell string:
 
 ```json
-"cimol": {
-  "display_name": "Cimol",
+"dev": {
+  "display_name": "Dev Bot",
   "mode": "command",
-  "command": "/opt/orca-bots/cimol.sh --fast",
+  "command": "/opt/orca-bots/dev.sh --fast",
   "timeout_sec": 60
 }
 ```
@@ -141,7 +141,7 @@ curl http://127.0.0.1:8788/health
 curl -X POST http://127.0.0.1:8788/webhook \
   -H "Authorization: Bearer change-me-global-token" \
   -H "Content-Type: application/json" \
-  -d '{"bot":"betmen","source":"orca-wear","via":"keyboard","text":"Status?"}'
+  -d '{"bot":"ops","source":"orca-wear","via":"keyboard","text":"Status?"}'
 ```
 
 Then point the watch app's `webhookUrl` for that bot at
@@ -220,10 +220,10 @@ In `bots.local.json` (pushed with `./scripts/push-config.sh`):
   "ntfyTopic": "your-private-orca-topic",
   "bots": [
     {
-      "id": "cola",
-      "name": "Cola",
+      "id": "assistant",
+      "name": "Assistant",
       "webhookUrl": "https://bridge.example.com/webhook",
-      "webhookToken": "change-me-cola-token"
+      "webhookToken": "change-me-bot-token"
     }
   ]
 }

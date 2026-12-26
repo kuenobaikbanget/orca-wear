@@ -4,25 +4,25 @@
   "ntfyToken": "",
   "bots": [
     {
-      "id": "cola",
-      "name": "Cola",
+      "id": "assistant",
+      "name": "Assistant",
       "host": "Local PC",
       "accentHex": "#38BDF8",
       "webhookUrl": "",
       "webhookToken": ""
     },
     {
-      "id": "betmen",
-      "name": "Betmen",
-      "host": "VPS Dev",
+      "id": "ops",
+      "name": "Ops Bot",
+      "host": "Server 1",
       "accentHex": "#FBBF24",
       "webhookUrl": "",
       "webhookToken": ""
     },
     {
-      "id": "cimol",
-      "name": "Cimol",
-      "host": "VPS Tencent",
+      "id": "dev",
+      "name": "Dev Bot",
+      "host": "Server 2",
       "accentHex": "#34D399",
       "webhookUrl": "",
       "webhookToken": ""
