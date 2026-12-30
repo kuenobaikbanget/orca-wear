@@ -41,7 +41,8 @@ import androidx.wear.compose.material.Text
 import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.ui.theme.OrcaColors
 
-private val QUICK_REPLIES = listOf(
+/** Fallback quick replies when a bot has no `quickReplies` configured. */
+val DEFAULT_QUICK_REPLIES = listOf(
     "Status?",
     "Cek PR",
     "Lanjut"
@@ -59,6 +60,7 @@ fun KeyboardInputSheet(
 ) {
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
+    val quickReplies = bot.quickReplies.ifEmpty { DEFAULT_QUICK_REPLIES }
 
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
@@ -124,7 +126,7 @@ fun KeyboardInputSheet(
                 }
             }
 
-            items(items = QUICK_REPLIES, key = { it }) { quickText ->
+            items(items = quickReplies, key = { it }) { quickText ->
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier

@@ -9,6 +9,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -137,6 +138,65 @@ class WebhookClientTest {
 
             val recorded = server.takeRequest()
             assertNull(recorded.getHeader("Authorization"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `omits actionId from payload json when null so plain texts stay clean`() {
+        val client = WebhookClient()
+        val payloadJson = client.buildPayloadJson(botId = "cola", via = "voice", text = "Halo")
+
+        assertFalse(payloadJson.contains("actionId"))
+        val decoded = json.decodeFromString(WebhookPayload.serializer(), payloadJson)
+        assertNull(decoded.actionId)
+    }
+
+    @Test
+    fun `includes actionId in payload json when set`() {
+        val client = WebhookClient()
+        val payloadJson = client.buildPayloadJson(
+            botId = "cola",
+            via = "action",
+            text = "approve 42",
+            actionId = "ap42"
+        )
+
+        assertTrue(payloadJson.contains("\"actionId\":\"ap42\""))
+        val decoded = json.decodeFromString(WebhookPayload.serializer(), payloadJson)
+        assertEquals("action", decoded.via)
+        assertEquals("approve 42", decoded.text)
+        assertEquals("ap42", decoded.actionId)
+    }
+
+    @Test
+    fun `posts actionId in webhook body when triggering a message action`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+        server.start()
+        try {
+            val client = WebhookClient()
+            val bot = BotConfig(
+                id = "cola",
+                name = "Cola",
+                webhookUrl = server.url("/webhook/cola").toString()
+            )
+
+            val result = client.sendMessage(
+                bot = bot,
+                via = "action",
+                text = "approve 42",
+                actionId = "ap42"
+            )
+            assertEquals(WebhookResult.Success, result)
+
+            val recorded = server.takeRequest()
+            val decoded = json.decodeFromString(WebhookPayload.serializer(), recorded.body.readUtf8())
+            assertEquals("cola", decoded.bot)
+            assertEquals("action", decoded.via)
+            assertEquals("approve 42", decoded.text)
+            assertEquals("ap42", decoded.actionId)
         } finally {
             server.shutdown()
         }

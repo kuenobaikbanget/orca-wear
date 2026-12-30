@@ -14,6 +14,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ChatAction
 import dev.kueno.orcawear.model.ChatMessage
 
 object NotificationHelper {
@@ -23,6 +24,12 @@ object NotificationHelper {
     const val LISTENER_NOTIFICATION_ID = 4201
     const val EXTRA_BOT_ID = MainActivity.EXTRA_BOT_ID
     const val REMOTE_INPUT_KEY = "orca_wear_direct_reply"
+    const val ACTION_TRIGGER_MESSAGE_ACTION = "dev.kueno.orcawear.action.TRIGGER_MESSAGE_ACTION"
+    const val EXTRA_MESSAGE_ID = "extra_message_id"
+    const val EXTRA_ACTION_ID = "extra_action_id"
+    const val EXTRA_ACTION_LABEL = "extra_action_label"
+    const val EXTRA_ACTION_PAYLOAD = "extra_action_payload"
+    const val MAX_NOTIFICATION_ACTIONS = 2
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -86,7 +93,7 @@ object NotificationHelper {
     fun postReplyNotification(context: Context, bot: BotConfig, message: ChatMessage) {
         if (!hasNotificationPermission(context)) return
         ensureChannels(context)
-        val notification = buildReplyNotification(context, bot, previewText(message))
+        val notification = buildReplyNotification(context, bot, message)
         runCatching {
             NotificationManagerCompat.from(context).notify(replyNotificationId(bot.id), notification)
         }
@@ -112,7 +119,8 @@ object NotificationHelper {
         }
     }
 
-    private fun buildReplyNotification(context: Context, bot: BotConfig, text: String): Notification {
+    private fun buildReplyNotification(context: Context, bot: BotConfig, message: ChatMessage): Notification {
+        val text = previewText(message)
         val requestCode = bot.id.hashCode()
         val openIntent = PendingIntent.getActivity(
             context,
@@ -138,7 +146,7 @@ object NotificationHelper {
             replyIntent
         ).addRemoteInput(remoteInput).build()
 
-        return NotificationCompat.Builder(context, CHANNEL_REPLIES_ID)
+        val builder = NotificationCompat.Builder(context, CHANNEL_REPLIES_ID)
             .setSmallIcon(R.drawable.ic_notification_orca)
             .setContentTitle(bot.name)
             .setContentText(text)
@@ -147,8 +155,50 @@ object NotificationHelper {
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
-            .addAction(replyAction)
-            .build()
+
+        // One-tap action buttons (Allow / Deny / choices) BEFORE the Balas reply
+        // action — only while the message is still unresolved.
+        if (message.resolvedActionId == null) {
+            message.actions.take(MAX_NOTIFICATION_ACTIONS).forEachIndexed { index, action ->
+                builder.addAction(buildMessageAction(context, bot, message, action, index))
+            }
+        }
+        builder.addAction(replyAction)
+        return builder.build()
+    }
+
+    /**
+     * One-tap notification button for a [ChatAction]:
+     * a broadcast to [NotificationReplyReceiver] with action
+     * [ACTION_TRIGGER_MESSAGE_ACTION]. Each button gets a unique request code so
+     * Android never collapses distinct PendingIntents into one.
+     */
+    private fun buildMessageAction(
+        context: Context,
+        bot: BotConfig,
+        message: ChatMessage,
+        action: ChatAction,
+        index: Int
+    ): NotificationCompat.Action {
+        val requestCode = (bot.id.hashCode() * 131) + (message.id.hashCode() * 17) + index
+        val intent = Intent(context, NotificationReplyReceiver::class.java)
+            .setAction(ACTION_TRIGGER_MESSAGE_ACTION)
+            .putExtra(EXTRA_BOT_ID, bot.id)
+            .putExtra(EXTRA_MESSAGE_ID, message.id)
+            .putExtra(EXTRA_ACTION_ID, action.id)
+            .putExtra(EXTRA_ACTION_LABEL, action.label)
+            .putExtra(EXTRA_ACTION_PAYLOAD, action.payload)
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Action.Builder(
+            R.drawable.ic_check,
+            action.label,
+            pendingIntent
+        ).build()
     }
 
     private fun replyNotificationId(botId: String): Int {

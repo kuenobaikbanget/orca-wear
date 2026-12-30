@@ -9,6 +9,7 @@ import dev.kueno.orcawear.model.AppConfig
 import dev.kueno.orcawear.model.AppSettings
 import dev.kueno.orcawear.model.BackgroundNotifyMode
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ChatAction
 import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.NtfyEvent
@@ -50,6 +51,7 @@ data class ChatRepositoryState(
     val isAppInForeground: Boolean = false,
     val isSending: Boolean = false,
     val awaitingReplyBotIds: Set<String> = emptySet(),
+    val pendingAttentionBotIds: Set<String> = emptySet(),
     val lastOutgoingAtMs: Long = 0L
 )
 
@@ -113,7 +115,8 @@ class ChatRepository(private val application: Application) {
                 NtfyConnectionState.DISABLED
             } else {
                 NtfyConnectionState.CONNECTING
-            }
+            },
+            pendingAttentionBotIds = store.getPendingAttentionBotIds()
         )
     }
 
@@ -387,34 +390,7 @@ class ChatRepository(private val application: Application) {
             bots = current.config.bots,
             activeBotId = current.activeBotId
         )
-        val timestampMs = if (event.time > 0L) event.time * 1000L else System.currentTimeMillis()
-        val attachment = event.attachment
-        val imageUrl = if (NtfyStreamParser.isImageAttachment(attachment)) {
-            attachment?.url?.trim()?.ifBlank { null }
-        } else {
-            null
-        }
-        val attachmentName = attachment?.name?.trim()?.ifBlank { null }
-        val rawText = event.message.orEmpty().trim()
-        // Image-only messages keep an empty text (the bubble renders the image);
-        // other file attachments get a friendly paper-clip fallback label.
-        val text = when {
-            rawText.isNotEmpty() -> rawText
-            imageUrl != null -> ""
-            attachment != null -> "📎 ${attachmentName ?: "Lampiran"}"
-            else -> ""
-        }
-        val incomingMessage = ChatMessage(
-            id = "ntfy_${event.id}",
-            botId = targetBotId,
-            sender = MessageSender.BOT,
-            text = text,
-            timestampMs = timestampMs,
-            status = SendStatus.SENT,
-            externalId = event.id,
-            imageUrl = imageUrl,
-            attachmentName = attachmentName
-        )
+        val incomingMessage = buildIncomingMessage(event, targetBotId)
 
         val visibleInForeground = current.isAppInForeground && targetBotId == current.activeBotId
         // Single atomic store mutation: message + seen-id + stream cursor + unread
@@ -589,12 +565,18 @@ class ChatRepository(private val application: Application) {
         }
     }
 
-    private suspend fun dispatchWebhook(bot: BotConfig, message: ChatMessage) {
+    private suspend fun dispatchWebhook(
+        bot: BotConfig,
+        message: ChatMessage,
+        actionId: String? = null,
+        text: String = message.text
+    ) {
         setInFlight(+1)
         val result = webhookClient.sendMessage(
             bot = bot,
             via = message.via ?: "voice",
-            text = message.text
+            text = text,
+            actionId = actionId
         )
         setInFlight(-1)
 
@@ -639,7 +621,9 @@ class ChatRepository(private val application: Application) {
 
     private fun markAwaitingReply(botId: String) {
         awaitingReplyTimeoutJobs[botId]?.cancel()
+        val previous = _state.value
         _state.update { it.copy(awaitingReplyBotIds = it.awaitingReplyBotIds + botId) }
+        requestTileUpdateIfRelevant(previous, _state.value)
         awaitingReplyTimeoutJobs[botId] = scope.launch {
             delay(AWAITING_REPLY_TIMEOUT_MS)
             clearAwaitingReply(botId)
@@ -648,7 +632,59 @@ class ChatRepository(private val application: Application) {
 
     private fun clearAwaitingReply(botId: String) {
         awaitingReplyTimeoutJobs.remove(botId)?.cancel()
+        val previous = _state.value
         _state.update { it.copy(awaitingReplyBotIds = it.awaitingReplyBotIds - botId) }
+        requestTileUpdateIfRelevant(previous, _state.value)
+    }
+
+    // --- Message actions (Allow / Deny / choices) -----------------------------
+
+    /** UI entry point: fire-and-forget action trigger on the repository scope. */
+    fun triggerMessageAction(botId: String, messageId: String, action: ChatAction) {
+        scope.launch {
+            triggerMessageActionAndAwait(
+                botId = botId,
+                messageId = messageId,
+                actionId = action.id,
+                label = action.label,
+                payload = action.payload
+            )
+        }
+    }
+
+    /**
+     * Resolves one action on a bot message and dispatches its payload to the
+     * webhook. Guards against double-triggering when the message already has a
+     * [ChatMessage.resolvedActionId]. Suspends until the webhook POST completes —
+     * used by [NotificationReplyReceiver] inside `goAsync()`.
+     */
+    suspend fun triggerMessageActionAndAwait(
+        botId: String,
+        messageId: String,
+        actionId: String,
+        label: String,
+        payload: String
+    ) {
+        val bot = _state.value.config.bots
+            .firstOrNull { it.id.equals(botId, ignoreCase = true) }
+            ?: return
+        val target = store.getMessages(bot.id).firstOrNull { it.id == messageId } ?: return
+        if (target.resolvedActionId != null) return // already resolved — no double trigger
+        store.markActionResolved(bot.id, messageId, actionId)
+        store.clearUnread(bot.id)
+        val outgoing = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            botId = bot.id,
+            sender = MessageSender.USER,
+            text = label,
+            timestampMs = System.currentTimeMillis(),
+            status = SendStatus.SENDING,
+            via = "action"
+        )
+        store.appendMessage(outgoing)
+        markOutgoingNow()
+        refreshStateFromStore()
+        dispatchWebhook(bot, outgoing, actionId = actionId, text = payload)
     }
 
     // --- Helpers ---------------------------------------------------------------
@@ -664,12 +700,35 @@ class ChatRepository(private val application: Application) {
     private fun refreshStateFromStore() {
         val current = _state.value
         val botIds = current.config.bots.map { it.id }
+        val unreadCounts = store.getUnreadCounts()
+        val pendingAttention = store.getPendingAttentionBotIds()
         _state.update { state ->
             state.copy(
                 messages = store.getMessages(state.activeBotId),
                 messageCounts = store.getMessageCounts(botIds),
-                unreadCountsByBot = store.getUnreadCounts()
+                unreadCountsByBot = unreadCounts,
+                pendingAttentionBotIds = pendingAttention
             )
+        }
+        requestTileUpdateIfRelevant(current, _state.value)
+    }
+
+    /**
+     * Asks Wear OS to re-render the Tile whenever a tile-visible field changed:
+     * unread counts, pending-attention bots or awaiting-reply bots. Wrapped in
+     * runCatching so a tile failure can never break chat flow.
+     */
+    private fun requestTileUpdateIfRelevant(
+        previous: ChatRepositoryState,
+        current: ChatRepositoryState
+    ) {
+        if (previous.unreadCountsByBot != current.unreadCountsByBot ||
+            previous.pendingAttentionBotIds != current.pendingAttentionBotIds ||
+            previous.awaitingReplyBotIds != current.awaitingReplyBotIds
+        ) {
+            runCatching {
+                TileService.getUpdater(application).requestUpdate(OrcaWearTileService::class.java)
+            }
         }
     }
 
@@ -703,6 +762,48 @@ class ChatRepository(private val application: Application) {
         private const val MAX_ERROR_REASON_CHARS = 24
         private val HTTP_STATUS_REGEX = Regex("^HTTP (\\d{3})$")
         private val WHITESPACE_REGEX = Regex("\\s+")
+
+        /**
+         * Pure helper (unit-tested): builds the persisted [ChatMessage] for one
+         * incoming ntfy event, including parsed action buttons and the
+         * needs-attention flag.
+         */
+        internal fun buildIncomingMessage(
+            event: NtfyEvent,
+            targetBotId: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): ChatMessage {
+            val attachment = event.attachment
+            val imageUrl = if (NtfyStreamParser.isImageAttachment(attachment)) {
+                attachment?.url?.trim()?.ifBlank { null }
+            } else {
+                null
+            }
+            val attachmentName = attachment?.name?.trim()?.ifBlank { null }
+            val rawText = event.message.orEmpty().trim()
+            // Image-only messages keep an empty text (the bubble renders the image);
+            // other file attachments get a friendly paper-clip fallback label.
+            val text = when {
+                rawText.isNotEmpty() -> rawText
+                imageUrl != null -> ""
+                attachment != null -> "📎 ${attachmentName ?: "Lampiran"}"
+                else -> ""
+            }
+            val actions = NtfyStreamParser.extractChatActions(event)
+            return ChatMessage(
+                id = "ntfy_${event.id}",
+                botId = targetBotId,
+                sender = MessageSender.BOT,
+                text = text,
+                timestampMs = if (event.time > 0L) event.time * 1000L else nowMs,
+                status = SendStatus.SENT,
+                externalId = event.id,
+                imageUrl = imageUrl,
+                attachmentName = attachmentName,
+                actions = actions,
+                needsAttention = NtfyStreamParser.isNeedsAttention(event, actions)
+            )
+        }
 
         /**
          * Pure decision helper (unit-tested): whether the background
