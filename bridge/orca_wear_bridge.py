@@ -328,6 +328,107 @@ def split_for_watch(text, max_chars=DEFAULT_MAX_CHARS, max_chunks=DEFAULT_MAX_CH
 
 
 # ---------------------------------------------------------------------------
+# Watch action cards
+# ---------------------------------------------------------------------------
+
+# ntfy hard limit: at most 3 actions per message.
+MAX_WATCH_ACTIONS = 3
+ALLOWED_ACTION_STYLES = ("default", "primary", "danger")
+# One combined pattern so markers are consumed in document order: group 1 is a
+# fenced ```orca-actions JSON block, group 2 a compact [action:...] line.
+_ACTION_MARKER = re.compile(
+    r"```[ \t]*orca-actions[ \t]*\r?\n(.*?)```"
+    r"|^[ \t]*\[action:([^\]\r\n]*)\][ \t]*$",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
+
+
+def _slugify(value):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(value).lower()).strip("-")
+    return slug or "action"
+
+
+def _normalize_action_style(style):
+    value = str(style or "default").strip().lower()
+    return value if value in ALLOWED_ACTION_STYLES else "default"
+
+
+def _normalize_watch_action(item, seen_ids):
+    """Normalize one action dict; returns None when unusable (no label)."""
+    if not isinstance(item, dict):
+        return None
+    label = str(item.get("label") or "").strip()
+    if not label:
+        return None
+    payload = str(item.get("payload") or "").strip()
+    action_id = str(item.get("id") or "").strip()
+    if not payload:
+        payload = action_id or label
+    if not action_id:
+        action_id = _slugify(payload)
+        if action_id in seen_ids:
+            action_id = "%s-%d" % (_slugify(payload), len(seen_ids))
+    seen_ids.add(action_id)
+    return {
+        "id": action_id,
+        "label": label,
+        "payload": payload,
+        "style": _normalize_action_style(item.get("style")),
+    }
+
+
+def extract_watch_actions(text):
+    """Split watch action cards out of a bot reply.
+
+    Returns (cleaned_text, actions). Two deterministic marker formats:
+      - a fenced ```orca-actions block holding a JSON list of
+        {"id", "label", "payload", "style"} dicts
+      - compact `[action:Label|payload|style]` lines (payload defaults to the
+        label, style to "default")
+    Markers are removed from the returned text so raw JSON/lines never reach
+    the watch screen; at most MAX_WATCH_ACTIONS actions are kept. Malformed
+    JSON inside an orca-actions block fails safe: the block is dropped and
+    yields no actions.
+    """
+    if text is None:
+        return "", []
+    cleaned = str(text)
+    actions = []
+    seen_ids = set()
+
+    def collect(items):
+        for item in items:
+            if len(actions) >= MAX_WATCH_ACTIONS:
+                return
+            normalized = _normalize_watch_action(item, seen_ids)
+            if normalized is not None:
+                actions.append(normalized)
+
+    def marker_sub(match):
+        if match.group(1) is not None:  # fenced orca-actions block
+            try:
+                data = json.loads(match.group(1))
+            except ValueError:
+                return ""
+            if isinstance(data, dict):
+                data = [data]
+            if isinstance(data, list):
+                collect(data)
+            return ""
+        parts = [part.strip() for part in match.group(2).split("|")]
+        item = {"label": parts[0] if parts else ""}
+        if len(parts) > 1 and parts[1]:
+            item["payload"] = parts[1]
+        if len(parts) > 2 and parts[2]:
+            item["style"] = parts[2]
+        collect([item])
+        return ""
+
+    cleaned = _ACTION_MARKER.sub(marker_sub, cleaned)
+    return cleaned, actions
+
+
+# ---------------------------------------------------------------------------
 # Bot runners
 # ---------------------------------------------------------------------------
 
@@ -338,6 +439,7 @@ def run_command_bot(bot_cfg, payload):
     env["ORCA_TEXT"] = str(payload.get("text") or "")
     env["ORCA_VIA"] = str(payload.get("via") or "")
     env["ORCA_SOURCE"] = str(payload.get("source") or "")
+    env["ORCA_ACTION_ID"] = str(payload.get("action_id") or "")
 
     timeout = int(bot_cfg.get("timeout_sec") or 120)
     argv = bot_cfg.get("argv")
@@ -546,7 +648,75 @@ def _header_safe(value):
         return value.encode("latin-1", "replace").decode("latin-1")
 
 
-def publish_to_ntfy(config, title, message):
+def _action_value_safe(value):
+    """Make a value safe inside an ntfy header value.
+
+    Strips CR/LF (header injection) and neutralizes the list separators
+    (`,`, `;`) and the extras separator (`=`) so action formatting can never
+    break the header or smuggle in extra fields.
+    """
+    text = str(value if value is not None else "")
+    text = re.sub(r"[\r\n]+", " ", text)
+    text = re.sub(r"[,;=]", "-", text)
+    return text.strip()
+
+
+def format_actions_header(actions):
+    """Build the ntfy `Actions` header value of broadcast actions.
+
+    Each action becomes
+    `broadcast, <label>, extras.action_id=<id>, extras.payload=<payload>,
+    extras.style=<style>, clear=true`; multiple actions share one
+    comma-separated header. Capped at MAX_WATCH_ACTIONS (ntfy's hard limit
+    of 3). Returns "" when there is nothing to send.
+    """
+    if not isinstance(actions, (list, tuple)):
+        return ""
+    parts = []
+    seen_ids = set()
+    for index, item in enumerate(actions):
+        if len(parts) >= MAX_WATCH_ACTIONS:
+            break
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        if not label:
+            continue
+        payload = str(item.get("payload") or "").strip()
+        action_id = str(item.get("id") or "").strip()
+        if not payload:
+            payload = action_id or label
+        if not action_id:
+            action_id = _slugify(payload)
+            if action_id in seen_ids:
+                action_id = "%s-%d" % (_slugify(payload), index)
+        seen_ids.add(action_id)
+        parts.append(
+            "broadcast, %s, extras.action_id=%s, extras.payload=%s, "
+            "extras.style=%s, clear=true"
+            % (
+                _action_value_safe(label),
+                _action_value_safe(action_id),
+                _action_value_safe(payload),
+                _action_value_safe(_normalize_action_style(item.get("style"))),
+            )
+        )
+    return ", ".join(parts)
+
+
+def _tag_safe(tag):
+    return re.sub(r"[\r\n,]+", " ", str(tag)).strip()
+
+
+def _normalize_priority(priority):
+    try:
+        value = int(str(priority).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if 1 <= value <= 5 else None
+
+
+def publish_to_ntfy(config, title, message, actions=None, tags=None, priority=None):
     base = str(config.get("ntfy_base_url") or "https://ntfy.sh").rstrip("/")
     topic = str(config.get("ntfy_topic") or "").strip().strip("/")
     if not topic:
@@ -557,6 +727,16 @@ def publish_to_ntfy(config, title, message):
         "Content-Type": "text/plain; charset=utf-8",
         "User-Agent": "orca-wear-bridge/1.1",
     }
+    actions_header = format_actions_header(actions)
+    if actions_header:
+        headers["Actions"] = _header_safe(actions_header)
+    clean_tags = [tag for tag in (_tag_safe(t) for t in (tags or [])) if tag]
+    if clean_tags:
+        headers["Tags"] = _header_safe(", ".join(clean_tags))
+    if priority is not None:
+        value = _normalize_priority(priority)
+        if value is not None:
+            headers["Priority"] = str(value)
     ntfy_token = str(config.get("ntfy_token") or "").strip()
     if ntfy_token:
         headers["Authorization"] = "Bearer " + ntfy_token
@@ -580,19 +760,27 @@ def process_webhook(config, payload):
     )
     try:
         raw_reply = run_bot(config, bot_id, bot_cfg, payload)
+        cleaned_reply, actions = extract_watch_actions(raw_reply)
         chunks = split_for_watch(
-            raw_reply,
+            cleaned_reply,
             max_chars=max_chars,
             max_chunks=max_chunks,
             preserve_inline_markdown=preserve,
         )
         if not any(chunk.strip() for chunk in chunks):
             chunks = ["(balasan kosong)"]
+        last_index = len(chunks) - 1
         for index, chunk in enumerate(chunks):
             if index and chunk_delay > 0:
                 # small pause so ntfy delivers the chunks in exact order
                 time.sleep(chunk_delay)
-            publish_to_ntfy(config, title, chunk)
+            if actions and index == last_index:
+                # action buttons belong at the very end of the reply
+                publish_to_ntfy(
+                    config, title, chunk, actions=actions, tags=["needs-attention"]
+                )
+            else:
+                publish_to_ntfy(config, title, chunk)
     except Exception as exc:  # tell the watch user something failed
         try:
             notice = format_for_watch("Error: %s" % exc, max_chars=300)
@@ -715,12 +903,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            action_id = str(
+                payload.get("actionId") or payload.get("action_id") or ""
+            ).strip()
             normalized = {
                 "bot": bot_id,
                 "source": str(payload.get("source") or "orca-wear"),
                 "via": str(payload.get("via") or ""),
                 "text": text,
             }
+            if action_id:
+                normalized["action_id"] = action_id
             self._send_json(202, {"ok": True, "queued": True})
 
             worker = threading.Thread(
