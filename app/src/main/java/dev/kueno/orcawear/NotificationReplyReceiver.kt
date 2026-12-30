@@ -23,6 +23,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 class NotificationReplyReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        // One-tap action button (Allow / Deny / choice) on a reply notification:
+        // resolve the action on the message and dispatch its payload to the webhook.
+        if (intent.action == NotificationHelper.ACTION_TRIGGER_MESSAGE_ACTION) {
+            handleTriggerMessageAction(context, intent)
+            return
+        }
+
         val botId = intent.getStringExtra(NotificationHelper.EXTRA_BOT_ID) ?: return
         val results = RemoteInput.getResultsFromIntent(intent)
         val text = results?.getCharSequence(NotificationHelper.REMOTE_INPUT_KEY)
@@ -42,6 +49,36 @@ class NotificationReplyReceiver : BroadcastReceiver() {
             val sendJob = launch { app.chatRepository.sendDirectReplyAndAwait(botId, text) }
             try {
                 withTimeoutOrNull(DIRECT_REPLY_TIMEOUT_MS) { sendJob.join() }
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    private fun handleTriggerMessageAction(context: Context, intent: Intent) {
+        val botId = intent.getStringExtra(NotificationHelper.EXTRA_BOT_ID) ?: return
+        val messageId = intent.getStringExtra(NotificationHelper.EXTRA_MESSAGE_ID) ?: return
+        val actionId = intent.getStringExtra(NotificationHelper.EXTRA_ACTION_ID) ?: return
+        val label = intent.getStringExtra(NotificationHelper.EXTRA_ACTION_LABEL).orEmpty()
+        val payload = intent.getStringExtra(NotificationHelper.EXTRA_ACTION_PAYLOAD).orEmpty()
+
+        // Dismiss the notification so the one-tap button cannot fire twice.
+        NotificationHelper.cancelReplyNotification(context, botId)
+
+        val app = context.applicationContext as? OrcaWearApplication ?: return
+        val pendingResult = goAsync()
+        receiverScope.launch {
+            val actionJob = launch {
+                app.chatRepository.triggerMessageActionAndAwait(
+                    botId = botId,
+                    messageId = messageId,
+                    actionId = actionId,
+                    label = label,
+                    payload = payload
+                )
+            }
+            try {
+                withTimeoutOrNull(DIRECT_REPLY_TIMEOUT_MS) { actionJob.join() }
             } finally {
                 pendingResult.finish()
             }

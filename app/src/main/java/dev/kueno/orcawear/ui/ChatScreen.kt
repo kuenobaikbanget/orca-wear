@@ -72,7 +72,9 @@ import androidx.wear.compose.material.SwipeToDismissBox
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import androidx.wear.compose.material.TimeTextDefaults
+import dev.kueno.orcawear.model.ActionStyle
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ChatAction
 import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.SendStatus
@@ -129,6 +131,8 @@ private val BotBubbleShape = RoundedCornerShape(
 
 private val VoiceConfirmCardShape = RoundedCornerShape(16.dp)
 
+private val ActionPillShape = RoundedCornerShape(14.dp)
+
 private val TopFadeBrush = Brush.verticalGradient(
     colors = listOf(
         OrcaColors.PureBlack,
@@ -156,6 +160,7 @@ fun OrcaWearApp(
     onSelectBot: (String) -> Unit,
     onQuickReply: (String) -> Unit,
     onRetryMessage: (String) -> Unit,
+    onTriggerAction: (String, ChatAction) -> Unit,
     onToggleVoiceAutoSend: () -> Unit,
     onCycleBackgroundNotifyMode: () -> Unit,
     onCycleVoiceLanguage: () -> Unit,
@@ -255,6 +260,7 @@ fun OrcaWearApp(
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
+                                onTriggerAction = onTriggerAction,
                                 onOpenImage = onOpenImage
                             )
                         }
@@ -268,6 +274,7 @@ fun OrcaWearApp(
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
+                                onTriggerAction = onTriggerAction,
                                 onOpenImage = onOpenImage
                             )
                         } else {
@@ -288,6 +295,7 @@ fun OrcaWearApp(
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
+                                onTriggerAction = onTriggerAction,
                                 onOpenImage = onOpenImage
                             )
                         } else {
@@ -352,6 +360,7 @@ private fun ChatThreadScreen(
     onOpenBotSwitcher: () -> Unit,
     onOpenKeyboardSheet: () -> Unit,
     onRetryMessage: (String) -> Unit,
+    onTriggerAction: (String, ChatAction) -> Unit,
     onOpenImage: (String, String?) -> Unit
 ) {
     val showThinking = state.isSending || state.isAwaitingReply
@@ -497,7 +506,8 @@ private fun ChatThreadScreen(
                                 animateEntrance = animateEntrance,
                                 ntfyBaseUrl = state.config.ntfyBaseUrl,
                                 ntfyToken = state.config.ntfyToken,
-                                onOpenImage = onOpenImage
+                                onOpenImage = onOpenImage,
+                                onTriggerAction = onTriggerAction
                             )
                         }
                     }
@@ -812,7 +822,8 @@ private fun BotBubble(
     animateEntrance: Boolean,
     ntfyBaseUrl: String,
     ntfyToken: String,
-    onOpenImage: (String, String?) -> Unit
+    onOpenImage: (String, String?) -> Unit,
+    onTriggerAction: (String, ChatAction) -> Unit
 ) {
     val entranceModifier = rememberEntranceModifier(animateEntrance)
     val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
@@ -892,7 +903,107 @@ private fun BotBubble(
             } else if (imageUrl != null) {
                 Spacer(modifier = Modifier.height(8.dp))
             }
+
+            if (message.actions.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                if (message.resolvedActionId == null) {
+                    // Unresolved: tappable pure-black AMOLED pills, stacked so they
+                    // always fit the bubble width (bubble caps at 176.dp, padding
+                    // keeps the pills under 168.dp).
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 11.dp, end = 11.dp, bottom = 9.dp)
+                    ) {
+                        message.actions.forEach { action ->
+                            MessageActionPill(
+                                action = action,
+                                onClick = { onTriggerAction(message.id, action) }
+                            )
+                        }
+                    }
+                } else {
+                    // Resolved: crisp non-interactive confirmation of the chosen action.
+                    val resolvedLabel = message.actions
+                        .firstOrNull { it.id == message.resolvedActionId }
+                        ?.label
+                        ?: message.resolvedActionId.orEmpty()
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 11.dp, end = 11.dp, bottom = 9.dp)
+                            .clip(ActionPillShape)
+                            .background(OrcaColors.CardSurface)
+                            .border(1.dp, OrcaColors.SubtleBorder, ActionPillShape)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "✓ $resolvedLabel",
+                            color = OrcaColors.TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
+    }
+}
+
+/**
+ * Compact action pill inside a bot bubble. PRIMARY inverts to white-on-black,
+ * DANGER gets an error-red border/text on a dark surface, DEFAULT is a subtle
+ * dark pill with white text.
+ */
+@Composable
+private fun MessageActionPill(
+    action: ChatAction,
+    onClick: () -> Unit
+) {
+    val background: Color
+    val border: Color
+    val textColor: Color
+    when (action.style) {
+        ActionStyle.PRIMARY -> {
+            background = OrcaColors.PrimaryWhite
+            border = OrcaColors.PrimaryWhite
+            textColor = OrcaColors.PureBlack
+        }
+
+        ActionStyle.DANGER -> {
+            background = OrcaColors.CardSurface
+            border = OrcaColors.ErrorRed
+            textColor = OrcaColors.ErrorRed
+        }
+
+        ActionStyle.DEFAULT -> {
+            background = OrcaColors.SecondaryButtonSurface
+            border = OrcaColors.SubtleBorder
+            textColor = OrcaColors.TextPrimary
+        }
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ActionPillShape)
+            .background(background)
+            .border(1.dp, border, ActionPillShape)
+            .wearPressClickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = action.label,
+            color = textColor,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

@@ -22,6 +22,8 @@ data class LoadedConfig(
 object ConfigLoader {
     const val LOCAL_CONFIG_FILENAME = "bots.local.json"
     const val EXAMPLE_CONFIG_FILENAME = "bots.example.json"
+    const val MAX_QUICK_REPLIES = 6
+    const val MAX_QUICK_REPLY_LENGTH = 32
 
     val json = Json {
         ignoreUnknownKeys = true
@@ -137,7 +139,8 @@ object ConfigLoader {
                     host = bot.host.trim(),
                     accentHex = bot.accentHex.trim().ifBlank { "#38BDF8" },
                     webhookUrl = bot.webhookUrl.trim(),
-                    webhookToken = bot.webhookToken.trim()
+                    webhookToken = bot.webhookToken.trim(),
+                    quickReplies = normalizeQuickReplies(bot.quickReplies)
                 )
             }
         return decoded.copy(
@@ -146,5 +149,19 @@ object ConfigLoader {
             ntfyToken = decoded.ntfyToken.trim(),
             bots = normalizedBots
         )
+    }
+
+    /**
+     * Normalizes a bot's quick-reply list: trims each entry, drops blanks,
+     * truncates to [MAX_QUICK_REPLY_LENGTH] chars, deduplicates preserving order
+     * and caps the list at [MAX_QUICK_REPLIES] items.
+     */
+    fun normalizeQuickReplies(raw: List<String>): List<String> {
+        return raw.asSequence()
+            .map { it.trim().take(MAX_QUICK_REPLY_LENGTH) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_QUICK_REPLIES)
+            .toList()
     }
 }

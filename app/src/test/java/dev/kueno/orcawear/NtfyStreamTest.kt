@@ -1,7 +1,11 @@
 package dev.kueno.orcawear
 
+import dev.kueno.orcawear.model.ActionStyle
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ChatAction
+import dev.kueno.orcawear.model.NtfyAction
 import dev.kueno.orcawear.model.NtfyAttachment
+import dev.kueno.orcawear.model.NtfyEvent
 import dev.kueno.orcawear.network.NtfyStreamClient
 import dev.kueno.orcawear.network.NtfyStreamParser
 import kotlinx.coroutines.flow.take
@@ -237,5 +241,128 @@ class NtfyStreamTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun `parses priority tags and actions from ntfy message json`() {
+        val line = """{"id":"p1","time":1700000010,"event":"message","topic":"t","title":"Cola","message":"Deploy PR #42?","priority":5,"tags":["approval"],"actions":[{"id":"a1","action":"broadcast","label":"Setuju","extras":{"payload":"approve pr 42","action_id":"approve_42","style":"primary"}},{"id":"a2","action":"broadcast","label":"Tolak","extras":{"payload":"reject pr 42","style":"danger"}}]}"""
+
+        val parsed = NtfyStreamParser.parseLine(line)
+        assertNotNull(parsed)
+        assertEquals(5, parsed!!.priority)
+        assertEquals(listOf("approval"), parsed.tags)
+        assertEquals(2, parsed.actions.size)
+        assertEquals("Setuju", parsed.actions[0].label)
+        assertEquals("approve pr 42", parsed.actions[0].extras["payload"])
+        assertEquals("reject pr 42", parsed.actions[1].extras["payload"])
+    }
+
+    @Test
+    fun `parses message json without priority or actions using defaults`() {
+        val parsed = NtfyStreamParser.parseLine(
+            """{"id":"p2","time":1700000010,"event":"message","topic":"t","message":"halo"}"""
+        )
+        assertNotNull(parsed)
+        assertEquals(3, parsed!!.priority)
+        assertTrue(parsed.actions.isEmpty())
+    }
+
+    @Test
+    fun `extractChatActions maps broadcast actions with payload id and style`() {
+        val event = NtfyEvent(
+            id = "e1",
+            actions = listOf(
+                NtfyAction(
+                    id = "a1",
+                    action = "broadcast",
+                    label = "  Setuju  ",
+                    extras = mapOf(
+                        "payload" to "approve 42",
+                        "action_id" to " ap42 ",
+                        "style" to "PRIMARY"
+                    )
+                ),
+                NtfyAction(
+                    action = "broadcast",
+                    label = "Tolak",
+                    extras = mapOf("payload" to "  reject 42  ", "style" to "danger")
+                ),
+                NtfyAction(action = "broadcast", label = "Buka")
+            )
+        )
+
+        val actions = NtfyStreamParser.extractChatActions(event)
+        assertEquals(3, actions.size)
+
+        assertEquals("ap42", actions[0].id)
+        assertEquals("Setuju", actions[0].label)
+        assertEquals("approve 42", actions[0].payload)
+        assertEquals(ActionStyle.PRIMARY, actions[0].style)
+
+        // Blank ntfy id and no action_id extra -> positional fallback id.
+        assertEquals("act_1", actions[1].id)
+        assertEquals("reject 42", actions[1].payload)
+        assertEquals(ActionStyle.DANGER, actions[1].style)
+
+        // No payload extra -> payload falls back to the label.
+        assertEquals("Buka", actions[2].payload)
+        assertEquals(ActionStyle.DEFAULT, actions[2].style)
+    }
+
+    @Test
+    fun `extractChatActions ignores pure view actions and blank labels but keeps view with payload`() {
+        val event = NtfyEvent(
+            id = "e2",
+            actions = listOf(
+                NtfyAction(id = "v1", action = "view", label = "Buka di browser", url = "https://example.com"),
+                NtfyAction(
+                    id = "v2",
+                    action = "view",
+                    label = "Lihat",
+                    url = "https://example.com",
+                    extras = mapOf("payload" to "open it")
+                ),
+                NtfyAction(id = "b1", action = "broadcast", label = "   "),
+                NtfyAction(id = "b2", action = "broadcast", label = "OK")
+            )
+        )
+
+        val actions = NtfyStreamParser.extractChatActions(event)
+        assertEquals(2, actions.size)
+        assertEquals("Lihat", actions[0].label)
+        assertEquals("open it", actions[0].payload)
+        assertEquals("b2", actions[1].id)
+        assertEquals("OK", actions[1].label)
+    }
+
+    @Test
+    fun `extractChatActions truncates labels to 24 chars and caps at 3 actions`() {
+        val longLabel = "Label nomor satu yang sangat panjang sekali"
+        val event = NtfyEvent(
+            id = "e3",
+            actions = (1..5).map { i ->
+                NtfyAction(id = "a$i", action = "broadcast", label = "$longLabel $i")
+            }
+        )
+
+        val actions = NtfyStreamParser.extractChatActions(event)
+        assertEquals(3, actions.size)
+        assertEquals("$longLabel 1".take(24), actions[0].label)
+        assertTrue(actions.all { it.label.length <= 24 })
+    }
+
+    @Test
+    fun `isNeedsAttention flags actions high priority and attention tags`() {
+        val plain = NtfyEvent(id = "e", message = "halo")
+        assertFalse(NtfyStreamParser.isNeedsAttention(plain, emptyList()))
+        assertTrue(NtfyStreamParser.isNeedsAttention(plain, listOf(ChatAction("a", "OK", "ok"))))
+        assertTrue(NtfyStreamParser.isNeedsAttention(plain.copy(priority = 4), emptyList()))
+        assertTrue(NtfyStreamParser.isNeedsAttention(plain.copy(priority = 5), emptyList()))
+        assertFalse(NtfyStreamParser.isNeedsAttention(plain.copy(priority = 3), emptyList()))
+        assertTrue(NtfyStreamParser.isNeedsAttention(plain.copy(tags = listOf("APPROVAL")), emptyList()))
+        assertTrue(NtfyStreamParser.isNeedsAttention(plain.copy(tags = listOf("needs-attention")), emptyList()))
+        assertTrue(NtfyStreamParser.isNeedsAttention(plain.copy(tags = listOf("warning")), emptyList()))
+        assertTrue(NtfyStreamParser.isNeedsAttention(plain.copy(tags = listOf("Action")), emptyList()))
+        assertFalse(NtfyStreamParser.isNeedsAttention(plain.copy(tags = listOf("info")), emptyList()))
     }
 }

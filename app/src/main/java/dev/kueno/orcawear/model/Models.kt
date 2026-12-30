@@ -1,6 +1,7 @@
 package dev.kueno.orcawear.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 
 @Immutable
@@ -11,7 +12,8 @@ data class BotConfig(
     val host: String = "",
     val accentHex: String = "#38BDF8",
     val webhookUrl: String = "",
-    val webhookToken: String = ""
+    val webhookToken: String = "",
+    val quickReplies: List<String> = emptyList()
 )
 
 @Immutable
@@ -50,6 +52,22 @@ enum class VoiceLanguage {
     EN
 }
 
+@Serializable
+enum class ActionStyle {
+    DEFAULT,
+    PRIMARY,
+    DANGER
+}
+
+@Immutable
+@Serializable
+data class ChatAction(
+    val id: String,
+    val label: String,
+    val payload: String,
+    val style: ActionStyle = ActionStyle.DEFAULT
+)
+
 @Immutable
 @Serializable
 data class ChatMessage(
@@ -63,7 +81,10 @@ data class ChatMessage(
     val externalId: String? = null,
     val errorReason: String? = null,
     val imageUrl: String? = null,
-    val attachmentName: String? = null
+    val attachmentName: String? = null,
+    val actions: List<ChatAction> = emptyList(),
+    val resolvedActionId: String? = null,
+    val needsAttention: Boolean = false
 )
 
 @Immutable
@@ -89,7 +110,11 @@ data class WebhookPayload(
     val bot: String,
     val source: String = "orca-wear",
     val via: String,
-    val text: String
+    val text: String,
+    // NEVER: omitted from the JSON when null so plain text payloads stay clean;
+    // still encoded when a real action id is present (bridge accepts both).
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val actionId: String? = null
 )
 
 @Immutable
@@ -102,6 +127,16 @@ data class NtfyAttachment(
 )
 
 @Serializable
+data class NtfyAction(
+    val id: String = "",
+    val action: String = "",
+    val label: String = "",
+    val url: String = "",
+    val extras: Map<String, String> = emptyMap(),
+    val clear: Boolean = false
+)
+
+@Serializable
 data class NtfyEvent(
     val id: String = "",
     val time: Long = 0L,
@@ -110,5 +145,7 @@ data class NtfyEvent(
     val title: String? = null,
     val message: String? = null,
     val tags: List<String> = emptyList(),
-    val attachment: NtfyAttachment? = null
+    val attachment: NtfyAttachment? = null,
+    val priority: Int = 3,
+    val actions: List<NtfyAction> = emptyList()
 )

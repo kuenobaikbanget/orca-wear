@@ -2,6 +2,7 @@ package dev.kueno.orcawear.data
 
 import dev.kueno.orcawear.model.AppSettings
 import dev.kueno.orcawear.model.ChatMessage
+import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.PersistedStoreData
 import dev.kueno.orcawear.model.SendStatus
 import kotlinx.serialization.json.Json
@@ -151,6 +152,52 @@ class ChatStore(
         }
         state = state.copy(messagesByBot = updatedMap)
         saveToDisk(state)
+    }
+
+    /**
+     * Atomically marks one action on a message as resolved: sets
+     * [ChatMessage.resolvedActionId] and clears [ChatMessage.needsAttention] on
+     * that message and persists in a single disk write.
+     *
+     * @return the updated message list for [botId] (unchanged when the message id
+     * does not exist)
+     */
+    fun markActionResolved(
+        botId: String,
+        messageId: String,
+        actionId: String
+    ): List<ChatMessage> = synchronized(lock) {
+        val current = state.messagesByBot[botId].orEmpty()
+        val updatedList = current.map { msg ->
+            if (msg.id == messageId) {
+                msg.copy(resolvedActionId = actionId, needsAttention = false)
+            } else {
+                msg
+            }
+        }
+        val updatedMap = state.messagesByBot.toMutableMap().apply {
+            put(botId, updatedList)
+        }
+        state = state.copy(messagesByBot = updatedMap)
+        saveToDisk(state)
+        updatedList
+    }
+
+    /**
+     * Bot ids that have at least one BOT message still needing attention: an
+     * unresolved actionable message (`actions` non-empty and `resolvedActionId`
+     * null) or any message flagged `needsAttention`.
+     */
+    fun getPendingAttentionBotIds(): Set<String> = synchronized(lock) {
+        state.messagesByBot.entries
+            .filter { (_, messages) ->
+                messages.any { msg ->
+                    msg.sender == MessageSender.BOT &&
+                        ((msg.actions.isNotEmpty() && msg.resolvedActionId == null) || msg.needsAttention)
+                }
+            }
+            .map { it.key }
+            .toSet()
     }
 
     fun getUnreadCounts(): Map<String, Int> = synchronized(lock) {

@@ -2,6 +2,7 @@ package dev.kueno.orcawear
 
 import dev.kueno.orcawear.data.ChatStore
 import dev.kueno.orcawear.model.BackgroundNotifyMode
+import dev.kueno.orcawear.model.ChatAction
 import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.SendStatus
@@ -341,5 +342,91 @@ class ChatStoreTest {
         assertFalse(store.getSettings().voiceAutoSend)
         assertEquals(BackgroundNotifyMode.SMART_WINDOW, store.getSettings().backgroundNotifyMode)
         assertEquals(VoiceLanguage.AUTO, store.getSettings().voiceLanguage)
+    }
+
+    @Test
+    fun `loads legacy message json without action fields using empty defaults`() {
+        val file = File(tempFolder.root, ChatStore.STORE_FILENAME)
+        file.writeText(
+            """{"messagesByBot":{"cola":[{"id":"m1","botId":"cola","sender":"BOT","text":"Halo lama","timestampMs":1000,"status":"SENT"}]},"seenExternalIds":[],"settings":{}}"""
+        )
+
+        val store = ChatStore(file)
+        val message = store.getMessages("cola").single()
+        assertTrue(message.actions.isEmpty())
+        assertNull(message.resolvedActionId)
+        assertFalse(message.needsAttention)
+        assertTrue(store.getPendingAttentionBotIds().isEmpty())
+    }
+
+    @Test
+    fun `markActionResolved sets resolvedActionId clears needsAttention and persists`() {
+        val (file, store) = newStore()
+        store.appendMessage(
+            incomingMessage().copy(
+                actions = listOf(ChatAction(id = "approve", label = "Setuju", payload = "approve 1")),
+                needsAttention = true
+            )
+        )
+
+        val writesBefore = store.diskWriteCount
+        val updated = store.markActionResolved("cola", "ntfy_evt1", "approve")
+        assertEquals("exactly one disk write for the resolve", 1, store.diskWriteCount - writesBefore)
+        val msg = updated.single()
+        assertEquals("approve", msg.resolvedActionId)
+        assertFalse(msg.needsAttention)
+        assertEquals(1, msg.actions.size)
+
+        val reloaded = ChatStore(file)
+        val persisted = reloaded.getMessages("cola").single()
+        assertEquals("approve", persisted.resolvedActionId)
+        assertFalse(persisted.needsAttention)
+    }
+
+    @Test
+    fun `getPendingAttentionBotIds returns bots with unresolved actions or attention flags`() {
+        val (file, store) = newStore()
+        store.appendMessage(
+            incomingMessage(id = "m1", botId = "cola", externalId = "e1").copy(
+                actions = listOf(ChatAction("a1", "OK", "ok")),
+                needsAttention = true
+            )
+        )
+        store.appendMessage(
+            incomingMessage(id = "m2", botId = "betmen", externalId = "e2").copy(needsAttention = true)
+        )
+        // USER messages never count as pending attention, even with actions set.
+        store.appendMessage(
+            ChatMessage(
+                id = "u1",
+                botId = "cimol",
+                sender = MessageSender.USER,
+                text = "halo",
+                timestampMs = 1L
+            ).copy(actions = listOf(ChatAction("a", "x", "y")), needsAttention = true)
+        )
+        // Plain bot message without actions/attention does not count.
+        store.appendMessage(incomingMessage(id = "m3", botId = "cimol", externalId = "e3"))
+
+        assertEquals(setOf("cola", "betmen"), store.getPendingAttentionBotIds())
+
+        store.markActionResolved("cola", "m1", "a1")
+        // cola resolved, but betmen is still flagged via needsAttention.
+        assertEquals(setOf("betmen"), store.getPendingAttentionBotIds())
+
+        val reloaded = ChatStore(file)
+        assertEquals(setOf("betmen"), reloaded.getPendingAttentionBotIds())
+    }
+
+    @Test
+    fun `getPendingAttentionBotIds is empty once the actionable message is resolved`() {
+        val (_, store) = newStore()
+        store.appendMessage(
+            incomingMessage().copy(actions = listOf(ChatAction("a1", "OK", "ok")))
+        )
+        assertEquals(setOf("cola"), store.getPendingAttentionBotIds())
+
+        store.markActionResolved("cola", "ntfy_evt1", "a1")
+        assertTrue(store.getPendingAttentionBotIds().isEmpty())
     }
 }

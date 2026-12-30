@@ -174,4 +174,56 @@ class ConfigLoaderTest {
         assertEquals("none", ConfigLoader.configFingerprint(null))
         assertEquals("none", ConfigLoader.configFingerprint(File(tempFolder.root, "missing.json")))
     }
+
+    @Test
+    fun `quickReplies default to empty list when missing from config`() {
+        val config = ConfigLoader.parseConfig(
+            """{"bots":[{"id":"cola","name":"Cola","webhookUrl":"https://hook/cola"}]}"""
+        )
+
+        assertEquals(emptyList<String>(), config.bots.single().quickReplies)
+    }
+
+    @Test
+    fun `normalizes quick replies trimming blanks deduping truncating to 32 and capping at 6`() {
+        val long = "y".repeat(40)
+        val config = ConfigLoader.parseConfig(
+            """
+            {
+              "bots": [
+                {
+                  "id": "cola",
+                  "name": "Cola",
+                  "quickReplies": [
+                    "  Status?  ",
+                    "",
+                    "   ",
+                    "Status?",
+                    "  $long  ",
+                    "Cek PR",
+                    "Lanjut",
+                    "Extra 1",
+                    "Extra 2"
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        assertEquals(
+            listOf("Status?", "y".repeat(32), "Cek PR", "Lanjut", "Extra 1", "Extra 2"),
+            config.bots.single().quickReplies
+        )
+    }
+
+    @Test
+    fun `normalizeQuickReplies handles empty and all-blank input`() {
+        assertEquals(emptyList<String>(), ConfigLoader.normalizeQuickReplies(emptyList()))
+        assertEquals(emptyList<String>(), ConfigLoader.normalizeQuickReplies(listOf(" ", "", "   ")))
+        assertEquals(
+            listOf("A", "B"),
+            ConfigLoader.normalizeQuickReplies(listOf("A", "A", " B ", "B"))
+        )
+    }
 }

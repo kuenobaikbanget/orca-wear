@@ -1,7 +1,12 @@
 package dev.kueno.orcawear
 
 import dev.kueno.orcawear.model.BackgroundNotifyMode
+import dev.kueno.orcawear.model.MessageSender
+import dev.kueno.orcawear.model.NtfyAction
+import dev.kueno.orcawear.model.NtfyEvent
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -63,5 +68,65 @@ class ChatRepositoryTest {
                 smartWindowRemainingMs = 0L
             )
         )
+    }
+
+    @Test
+    fun `buildIncomingMessage attaches parsed actions and needsAttention flag`() {
+        val event = NtfyEvent(
+            id = "evt9",
+            time = 1_700_000_100L,
+            event = "message",
+            topic = "orca",
+            title = "Cola",
+            message = "  Deploy PR #42?  ",
+            priority = 4,
+            actions = listOf(
+                NtfyAction(
+                    id = "a1",
+                    action = "broadcast",
+                    label = "Setuju",
+                    extras = mapOf("payload" to "approve 42")
+                )
+            )
+        )
+
+        val msg = ChatRepository.buildIncomingMessage(event, "cola", nowMs = 999L)
+        assertEquals("ntfy_evt9", msg.id)
+        assertEquals("cola", msg.botId)
+        assertEquals(MessageSender.BOT, msg.sender)
+        assertEquals("Deploy PR #42?", msg.text)
+        assertEquals(1_700_000_100L * 1000L, msg.timestampMs)
+        assertEquals("evt9", msg.externalId)
+        assertEquals(1, msg.actions.size)
+        assertEquals("Setuju", msg.actions[0].label)
+        assertEquals("approve 42", msg.actions[0].payload)
+        assertTrue(msg.needsAttention)
+        assertNull(msg.resolvedActionId)
+    }
+
+    @Test
+    fun `buildIncomingMessage flags high priority and attention tags without actions`() {
+        val base = NtfyEvent(id = "e1", time = 100L, event = "message", topic = "t", message = "halo")
+
+        val plain = ChatRepository.buildIncomingMessage(base, "cola", nowMs = 999L)
+        assertFalse(plain.needsAttention)
+        assertTrue(plain.actions.isEmpty())
+
+        assertTrue(
+            ChatRepository.buildIncomingMessage(base.copy(priority = 5), "cola", 999L).needsAttention
+        )
+        assertTrue(
+            ChatRepository.buildIncomingMessage(base.copy(tags = listOf("Approval")), "cola", 999L).needsAttention
+        )
+        assertFalse(
+            ChatRepository.buildIncomingMessage(base.copy(priority = 2, tags = listOf("info")), "cola", 999L).needsAttention
+        )
+    }
+
+    @Test
+    fun `buildIncomingMessage falls back to nowMs when event time is zero`() {
+        val event = NtfyEvent(id = "e2", time = 0L, event = "message", topic = "t", message = "hi")
+        val msg = ChatRepository.buildIncomingMessage(event, "cola", nowMs = 123_456L)
+        assertEquals(123_456L, msg.timestampMs)
     }
 }

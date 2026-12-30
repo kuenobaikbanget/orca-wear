@@ -9,7 +9,8 @@
       "host": "Local PC",
       "accentHex": "#38BDF8",
       "webhookUrl": "",
-      "webhookToken": ""
+      "webhookToken": "",
+      "quickReplies": ["Status?", "Cek PR", "Lanjut"]
     },
     {
       "id": "ops",
@@ -17,7 +18,8 @@
       "host": "Server 1",
       "accentHex": "#FBBF24",
       "webhookUrl": "",
-      "webhookToken": ""
+      "webhookToken": "",
+      "quickReplies": ["Deploy sekarang", "Rollback", "Lihat logs"]
     },
     {
       "id": "dev",
@@ -25,7 +27,8 @@
       "host": "Server 2",
       "accentHex": "#34D399",
       "webhookUrl": "",
-      "webhookToken": ""
+      "webhookToken": "",
+      "quickReplies": ["Cek CI", "Detail error", "Lanjut"]
     }
   ]
 }
