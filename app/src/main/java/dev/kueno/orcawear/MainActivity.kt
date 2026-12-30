@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity() {
                     onSelectBot = { botId -> viewModel.selectBot(botId) },
                     onQuickReply = { text -> viewModel.sendMessage(text = text, via = "keyboard") },
                     onRetryMessage = viewModel::retryMessage,
+                    onTriggerAction = { messageId, action -> viewModel.onTriggerAction(messageId, action) },
                     onToggleVoiceAutoSend = viewModel::toggleVoiceAutoSend,
                     onCycleBackgroundNotifyMode = {
                         viewModel.cycleBackgroundNotifyMode()

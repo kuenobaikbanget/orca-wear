@@ -1,5 +1,6 @@
 package dev.kueno.orcawear.tile
 
+import dev.kueno.orcawear.model.BotConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
@@ -166,5 +167,111 @@ class TileResourcesVersionTest {
         val fingerprint = TileResourcesVersion.avatarDirFingerprint(dir)
         assertFalse(fingerprint.contains("nested"))
         assertTrue(fingerprint.contains("cola.png"))
+    }
+
+    // ---- Live status tile helpers (TileLiveStatus) ----
+
+    private fun state(
+        id: String = "cola",
+        unread: Int = 0,
+        attention: Boolean = false
+    ) = TileBotState(
+        bot = BotConfig(id = id, name = id),
+        unreadCount = unread,
+        needsAttention = attention
+    )
+
+    @Test
+    fun `totalUnread sums positive counts across bot states`() {
+        val states = listOf(state("cola", unread = 2), state("betmen", unread = 0), state("cimol", unread = -1))
+        assertEquals(2, TileLiveStatus.totalUnread(states))
+        assertEquals(0, TileLiveStatus.totalUnread(emptyList()))
+    }
+
+    @Test
+    fun `badge label is empty when all clear`() {
+        assertEquals("", TileLiveStatus.badgeLabel(0, needsAttention = false))
+    }
+
+    @Test
+    fun `badge label shows count up to 9 and 9+ beyond`() {
+        assertEquals("1", TileLiveStatus.badgeLabel(1, needsAttention = false))
+        assertEquals("9", TileLiveStatus.badgeLabel(9, needsAttention = false))
+        assertEquals("9+", TileLiveStatus.badgeLabel(10, needsAttention = false))
+        assertEquals("9+", TileLiveStatus.badgeLabel(250, needsAttention = false))
+    }
+
+    @Test
+    fun `badge label is exclamation for attention with zero unread and count wins when both`() {
+        assertEquals("!", TileLiveStatus.badgeLabel(0, needsAttention = true))
+        assertEquals("3", TileLiveStatus.badgeLabel(3, needsAttention = true))
+    }
+
+    @Test
+    fun `badge color is amber for attention and cyan for plain unread`() {
+        assertEquals(TileLiveStatus.AMBER_ARGB, TileLiveStatus.badgeColorArgb(0, needsAttention = true))
+        assertEquals(TileLiveStatus.AMBER_ARGB, TileLiveStatus.badgeColorArgb(5, needsAttention = true))
+        assertEquals(TileLiveStatus.CYAN_ARGB, TileLiveStatus.badgeColorArgb(5, needsAttention = false))
+    }
+
+    @Test
+    fun `pill border is highlighted for attention or unread and flat zinc when idle`() {
+        val idle = TileLiveStatus.borderColorArgb(0, needsAttention = false)
+        assertEquals(TileLiveStatus.ZINC_BORDER_ARGB, idle)
+        val attention = TileLiveStatus.borderColorArgb(0, needsAttention = true)
+        val unread = TileLiveStatus.borderColorArgb(2, needsAttention = false)
+        assertTrue("attention border must differ from flat zinc", attention != idle)
+        assertTrue("unread border must differ from flat zinc", unread != idle)
+        assertEquals("attention border keeps the amber hue", TileLiveStatus.AMBER_ARGB and 0x00FFFFFF, attention and 0x00FFFFFF)
+        assertEquals("unread border keeps the cyan hue", TileLiveStatus.CYAN_ARGB and 0x00FFFFFF, unread and 0x00FFFFFF)
+    }
+
+    @Test
+    fun `hasAttention detects whether any shown bot needs attention`() {
+        assertFalse(TileLiveStatus.hasAttention(emptyList()))
+        assertFalse(TileLiveStatus.hasAttention(listOf(state("cola", unread = 2, attention = false))))
+        assertTrue(
+            TileLiveStatus.hasAttention(
+                listOf(state("cola", unread = 0, attention = false), state("betmen", unread = 0, attention = true))
+            )
+        )
+    }
+
+    @Test
+    fun `tile header shows ORCA when clear, ORCA bullet exclamation for attention-only, and count for unread`() {
+        assertEquals("ORCA", TileLiveStatus.tileHeaderText(0))
+        assertEquals("ORCA", TileLiveStatus.tileHeaderText(0, hasAttention = false))
+        assertEquals("ORCA • !", TileLiveStatus.tileHeaderText(0, hasAttention = true))
+        assertEquals("ORCA • 1 BARU", TileLiveStatus.tileHeaderText(1))
+        assertEquals("ORCA • 2 BARU", TileLiveStatus.tileHeaderText(2, hasAttention = true))
+        assertEquals("ORCA • 12 BARU", TileLiveStatus.tileHeaderText(12))
+        assertEquals("ORCA • 99+ BARU", TileLiveStatus.tileHeaderText(150))
+    }
+
+    @Test
+    fun `tile header color is cyan with unread, amber when attention-only, and muted when idle`() {
+        assertEquals(TileLiveStatus.HEADER_IDLE_ARGB, TileLiveStatus.tileHeaderColorArgb(0))
+        assertEquals(TileLiveStatus.HEADER_IDLE_ARGB, TileLiveStatus.tileHeaderColorArgb(0, hasAttention = false))
+        assertEquals(TileLiveStatus.AMBER_ARGB, TileLiveStatus.tileHeaderColorArgb(0, hasAttention = true))
+        assertEquals(TileLiveStatus.CYAN_ARGB, TileLiveStatus.tileHeaderColorArgb(3))
+        assertEquals(TileLiveStatus.CYAN_ARGB, TileLiveStatus.tileHeaderColorArgb(3, hasAttention = true))
+    }
+
+    @Test
+    fun `tile tap starts voice only when bot is all clear`() {
+        assertTrue(TileLiveStatus.shouldStartVoiceOnTileTap(0, needsAttention = false))
+        assertFalse(TileLiveStatus.shouldStartVoiceOnTileTap(1, needsAttention = false))
+        assertFalse(TileLiveStatus.shouldStartVoiceOnTileTap(0, needsAttention = true))
+        assertFalse(TileLiveStatus.shouldStartVoiceOnTileTap(7, needsAttention = true))
+    }
+
+    @Test
+    fun `withAlpha replaces only the alpha channel`() {
+        val color = 0xFF38BDF8.toInt()
+        val half = TileLiveStatus.withAlpha(color, 0.5f)
+        assertEquals(0x00FFFFFF and color, 0x00FFFFFF and half)
+        assertEquals(127, (half ushr 24) and 0xFF)
+        assertEquals(0xFF000000.toInt(), TileLiveStatus.withAlpha(color, 2f) and 0xFF000000.toInt())
+        assertEquals(0, TileLiveStatus.withAlpha(color, -1f) ushr 24)
     }
 }

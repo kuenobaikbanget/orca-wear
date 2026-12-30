@@ -17,7 +17,9 @@ Python 3.8+ standard library only — no pip installs, no virtualenv required.
 
 - `GET /health` → `200 {"ok": true}`
 - `POST /webhook` with header `Authorization: Bearer <token>` and JSON body
-  `{"bot": "<id>", "source": "orca-wear", "via": "voice|keyboard", "text": "..."}`:
+  `{"bot": "<id>", "source": "orca-wear", "via": "voice|keyboard", "text": "...", "actionId": "..."}`
+  (`actionId`/`action_id` optional — set when the watch user taps an action button,
+  forwarded to `command` bots as `ORCA_ACTION_ID`):
   - `401` — missing/wrong token (checked with `hmac.compare_digest`; per-bot `token`
     wins over the global `webhook_token`; fails closed when no token is configured)
   - `400` — malformed JSON or missing `bot`/`text`
@@ -78,6 +80,46 @@ Two more global-only keys (not per-bot):
 | `max_concurrent_workers` | `4` | max bot workers running at once; extra authenticated webhooks get `429` until a slot frees up (values `< 1` clamp to `1`) |
 | handler read timeout | `30s` | fixed in code (`BridgeHandler.timeout`); a client that stalls mid-body is disconnected instead of holding a thread forever |
 
+## Watch action cards (Allow/Deny buttons)
+
+A bot reply can end with tappable action buttons. The bridge strips the markers
+**before** chunking (raw JSON/marker lines never reach the watch screen) and
+publishes them as an ntfy `Actions` header using ntfy's pure-ASCII JSON array
+format (`json.dumps(..., ensure_ascii=True)`) of `broadcast` actions — plus
+`Tags: needs-attention` — on the **last** chunk only, so the buttons always land
+at the end of a multi-bubble reply. ntfy allows at most 3 actions per message, so
+extras are capped at 3. Encoding as ASCII JSON keeps the HTTP header `latin-1`
+safe, prevents CR/LF header injection, and preserves quotes, `,;=`, and
+Unicode/emoji labels and payloads losslessly.
+
+Two equivalent marker formats a bot can emit in its reply:
+
+````markdown
+```orca-actions
+[{"id": "allow", "label": "Setuju", "payload": "allow", "style": "primary"},
+ {"id": "deny", "label": "Tolak", "payload": "deny", "style": "danger"}]
+```
+````
+
+or compact bracket lines on their own line (payload defaults to the label,
+style to `default`, id is auto-derived from the slugified payload/label):
+
+```text
+[action:Setuju|allow|primary]
+[action:Tolak|deny|danger]
+```
+
+- `style` must be `default`, `primary` or `danger`; anything else falls back to `default`.
+- Malformed JSON inside an `orca-actions` block fails safe: the block is dropped
+  and no actions are published.
+- Each action is serialized inside the `Actions` JSON array as
+  `{"action": "broadcast", "label": "<label>", "extras": {"action_id": "<id>", "payload": "<payload>", "style": "<style>"}, "clear": true}`
+  with `ensure_ascii=True` so quotes, punctuation, and emoji round-trip cleanly.
+
+When the watch user taps a button, the app posts back to `/webhook` with
+`"actionId": "<id>"` (or `"action_id"`); the bridge forwards it to `command` bots
+as the `ORCA_ACTION_ID` environment variable (empty string when absent).
+
 ## Bot runner modes
 
 ### `orca_agent`
@@ -106,7 +148,7 @@ orca agent read <sessionId> --json     # latest assistant message = reply
 
 Runs any command. The text arrives on **stdin** and the reply is read from
 **stdout**. These env vars are set: `ORCA_BOT_ID`, `ORCA_TEXT`, `ORCA_VIA`,
-`ORCA_SOURCE`.
+`ORCA_SOURCE`, `ORCA_ACTION_ID` (from a watch action tap, empty when absent).
 
 ```json
 "ops": {
@@ -245,5 +287,9 @@ markdown table conversion and `preserve_inline_markdown`), `split_for_watch`
 (boundary priorities, `[1/N]` prefixes, UTF-8 byte limits, the `max_chunks` cap
 with the continuation notice), the `command` runner end-to-end against a mock
 ntfy server (including multi-chunk ordered publishing and `chunk_delay_sec`),
-and `orca_agent` JSON reply extraction (plus a full run against a fake `orca`
-binary).
+`orca_agent` JSON reply extraction (plus a full run against a fake `orca`
+binary), watch action card extraction (`extract_watch_actions`), ntfy
+`Actions`/`Tags`/`Priority` headers (ASCII JSON array format, quotes/punctuation,
+Unicode/emoji preservation, duplicate ID deduplication, 3-action cap, backward
+compatibility), last-chunk-only action attachment in `process_webhook`, and
+`actionId` → `ORCA_ACTION_ID` forwarding.

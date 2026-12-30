@@ -26,12 +26,18 @@ class WebhookClient(
         ignoreUnknownKeys = true
     }
 
-    fun buildPayloadJson(botId: String, via: String, text: String): String {
+    fun buildPayloadJson(
+        botId: String,
+        via: String,
+        text: String,
+        actionId: String? = null
+    ): String {
         val payload = WebhookPayload(
             bot = botId,
             source = "orca-wear",
             via = via,
-            text = text
+            text = text,
+            actionId = actionId
         )
         return json.encodeToString(WebhookPayload.serializer(), payload)
     }
@@ -39,7 +45,8 @@ class WebhookClient(
     suspend fun sendMessage(
         bot: BotConfig,
         via: String,
-        text: String
+        text: String,
+        actionId: String? = null
     ): WebhookResult {
         val url = bot.webhookUrl.trim()
         if (url.isBlank()) {
@@ -49,7 +56,8 @@ class WebhookClient(
         val payloadJson = buildPayloadJson(
             botId = bot.id,
             via = via,
-            text = text
+            text = text,
+            actionId = actionId
         )
 
         return withContext(Dispatchers.IO) {

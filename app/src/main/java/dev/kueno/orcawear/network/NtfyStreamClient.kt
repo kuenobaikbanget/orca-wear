@@ -1,6 +1,8 @@
 package dev.kueno.orcawear.network
 
+import dev.kueno.orcawear.model.ActionStyle
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ChatAction
 import dev.kueno.orcawear.model.NtfyAttachment
 import dev.kueno.orcawear.model.NtfyEvent
 import kotlinx.coroutines.CancellationException
@@ -79,6 +81,51 @@ object NtfyStreamParser {
         }
     }
 
+    /**
+     * Converts ntfy `actions` on an event into tappable [ChatAction]s for the watch.
+     * Pure `view` URL actions are ignored unless they also carry an explicit
+     * `extras["payload"]`; `broadcast` actions (and anything with a payload) become
+     * buttons. Capped at [MAX_CHAT_ACTIONS] per message.
+     */
+    fun extractChatActions(event: NtfyEvent): List<ChatAction> {
+        return event.actions
+            .mapIndexedNotNull { index, action ->
+                val label = action.label.trim()
+                if (label.isEmpty()) return@mapIndexedNotNull null
+                val payloadExtra = action.extras["payload"]?.trim()?.ifBlank { null }
+                val isPureView = action.action.equals("view", ignoreCase = true) && payloadExtra == null
+                if (isPureView) return@mapIndexedNotNull null
+
+                val id = action.extras["action_id"]?.trim()?.ifBlank { null }
+                    ?: action.id.trim().ifBlank { "act_$index" }
+                val style = when (action.extras["style"]?.trim()?.lowercase()) {
+                    "primary" -> ActionStyle.PRIMARY
+                    "danger" -> ActionStyle.DANGER
+                    else -> ActionStyle.DEFAULT
+                }
+                ChatAction(
+                    id = id,
+                    label = label.take(MAX_ACTION_LABEL_LENGTH),
+                    payload = payloadExtra ?: label,
+                    style = style
+                )
+            }
+            .take(MAX_CHAT_ACTIONS)
+    }
+
+    /**
+     * Whether an incoming event deserves attention: it carries action buttons,
+     * was published with high ntfy priority (>= 4), or is tagged with an
+     * attention/approval/action/warning tag (case-insensitive).
+     */
+    fun isNeedsAttention(event: NtfyEvent, actions: List<ChatAction>): Boolean {
+        if (actions.isNotEmpty()) return true
+        if (event.priority >= 4) return true
+        return event.tags.any { tag ->
+            NEEDS_ATTENTION_TAGS.any { it.equals(tag.trim(), ignoreCase = true) }
+        }
+    }
+
     fun resolveTargetBotId(
         title: String?,
         bots: List<BotConfig>,
@@ -110,6 +157,10 @@ object NtfyStreamParser {
 
         return activeBotId
     }
+
+    private const val MAX_CHAT_ACTIONS = 3
+    private const val MAX_ACTION_LABEL_LENGTH = 24
+    private val NEEDS_ATTENTION_TAGS = setOf("needs-attention", "approval", "action", "warning")
 }
 
 enum class NtfyConnectionState {

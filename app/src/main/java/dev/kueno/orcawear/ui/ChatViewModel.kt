@@ -9,6 +9,7 @@ import dev.kueno.orcawear.data.ConfigSource
 import dev.kueno.orcawear.model.AppConfig
 import dev.kueno.orcawear.model.BackgroundNotifyMode
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ChatAction
 import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.VoiceLanguage
 import dev.kueno.orcawear.data.ConfigLoader
@@ -36,6 +37,7 @@ data class ChatUiState(
     val unreadCountsByBot: Map<String, Int> = emptyMap(),
     val isSending: Boolean = false,
     val isAwaitingReply: Boolean = false,
+    val pendingAttentionBotIds: Set<String> = emptySet(),
     val isAppInForeground: Boolean = false,
     val voiceAutoSend: Boolean = true,
     val backgroundNotifyMode: BackgroundNotifyMode = BackgroundNotifyMode.SMART_WINDOW,
@@ -52,6 +54,9 @@ data class ChatUiState(
 
     val hasUnreadOtherBots: Boolean
         get() = unreadCountsByBot.any { (botId, count) -> botId != activeBotId && count > 0 }
+
+    val hasPendingAttention: Boolean
+        get() = pendingAttentionBotIds.isNotEmpty()
 }
 
 /**
@@ -83,6 +88,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             unreadCountsByBot = repo.unreadCountsByBot,
             isSending = repo.isSending,
             isAwaitingReply = repo.awaitingReplyBotIds.contains(repo.activeBotId),
+            pendingAttentionBotIds = repo.pendingAttentionBotIds,
             isAppInForeground = repo.isAppInForeground,
             voiceAutoSend = repo.settings.voiceAutoSend,
             backgroundNotifyMode = repo.settings.backgroundNotifyMode,
@@ -198,5 +204,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun retryMessage(messageId: String) {
         repository.retryMessage(messageId)
+    }
+
+    /** Fires one action button on a bot message (Allow / Deny / choice). */
+    fun onTriggerAction(messageId: String, action: ChatAction) {
+        repository.triggerMessageAction(uiState.value.activeBotId, messageId, action)
     }
 }

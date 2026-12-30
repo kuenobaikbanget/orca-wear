@@ -31,16 +31,19 @@
 -keep class dev.kueno.orcawear.NtfyListenerService { *; }
 -keep class dev.kueno.orcawear.NotificationReplyReceiver { *; }
 -keep class dev.kueno.orcawear.tile.OrcaWearTileService { *; }
+-keep class dev.kueno.orcawear.complication.OrcaWearComplicationService { *; }
 
-# --- Wear Tiles / Protolayout -------------------------------------------------
-# TileService implementations are bound by the system via the manifest
-# BIND_TILE_PROVIDER intent (AGP also keeps manifest components automatically).
+# --- Wear Tiles / Protolayout / Complications ---------------------------------
+# TileService and ComplicationDataSourceService implementations are bound by the
+# system via manifest intents (AGP also keeps manifest components automatically).
 # Protolayout nodes are built directly (no reflection on app classes), so only the
-# service subclass needs an explicit keep; dontwarn silences optional-dependency
-# noise from the tiles/protolayout libraries.
+# service subclasses need explicit keeps; dontwarn silences optional-dependency
+# noise from the tiles/protolayout/complications libraries.
 -keep class * extends androidx.wear.tiles.TileService { *; }
+-keep class * extends androidx.wear.watchface.complications.datasource.ComplicationDataSourceService { *; }
 -dontwarn androidx.wear.protolayout.**
 -dontwarn androidx.wear.tiles.**
+-dontwarn androidx.wear.watchface.**
 
 # --- OkHttp / Okio -------------------------------------------------------------
 # OkHttp 4.x and Okio ship consumer ProGuard rules that are applied automatically;

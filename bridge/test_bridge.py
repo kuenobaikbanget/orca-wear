@@ -44,6 +44,7 @@ class MockNtfyHandler(BaseHTTPRequestHandler):
             "title": self.headers.get("Title"),
             "authorization": self.headers.get("Authorization"),
             "body": body.decode("utf-8"),
+            "headers": {key: value for key, value in self.headers.items()},
         })
         type(self).event.set()
         self.send_response(200)
@@ -1303,6 +1304,401 @@ class WorkerConcurrencyTest(unittest.TestCase):
             server.server_close()
             ntfy_server.shutdown()
             ntfy_server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Watch action cards: extract_watch_actions
+# ---------------------------------------------------------------------------
+
+class ExtractWatchActionsTest(unittest.TestCase):
+
+    def test_fenced_json_block_is_extracted_and_stripped(self):
+        text = (
+            "Deploy selesai?\n"
+            "```orca-actions\n"
+            '[{"id": "allow", "label": "Setuju", "payload": "allow", "style": "primary"},'
+            ' {"id": "deny", "label": "Tolak", "payload": "deny", "style": "danger"}]\n'
+            "```"
+        )
+        cleaned, actions = bridge.extract_watch_actions(text)
+        self.assertEqual("Deploy selesai?", cleaned.strip())
+        self.assertNotIn("orca-actions", cleaned)
+        self.assertNotIn("allow", cleaned)
+        self.assertEqual(2, len(actions))
+        self.assertEqual(
+            {"id": "allow", "label": "Setuju", "payload": "allow", "style": "primary"},
+            actions[0],
+        )
+        self.assertEqual("deny", actions[1]["id"])
+        self.assertEqual("danger", actions[1]["style"])
+
+    def test_compact_action_lines_with_explicit_fields(self):
+        text = "OK?\n[action:Setuju|allow|primary]\n[action:Tolak|deny|danger]"
+        cleaned, actions = bridge.extract_watch_actions(text)
+        self.assertEqual("OK?", cleaned.strip())
+        self.assertEqual(2, len(actions))
+        self.assertEqual("allow", actions[0]["id"])
+        self.assertEqual("allow", actions[0]["payload"])
+        self.assertEqual("primary", actions[0]["style"])
+        self.assertEqual("deny", actions[1]["id"])
+        self.assertEqual("Tolak", actions[1]["label"])
+
+    def test_compact_line_defaults_payload_to_label_and_style_to_default(self):
+        cleaned, actions = bridge.extract_watch_actions("[action:Yes]")
+        self.assertEqual("", cleaned.strip())
+        self.assertEqual(1, len(actions))
+        self.assertEqual("Yes", actions[0]["label"])
+        self.assertEqual("Yes", actions[0]["payload"])
+        self.assertEqual("default", actions[0]["style"])
+        self.assertEqual("yes", actions[0]["id"])
+
+    def test_malformed_json_fails_safe(self):
+        text = "Halo\n```orca-actions\n{not valid json\n```"
+        cleaned, actions = bridge.extract_watch_actions(text)
+        self.assertEqual([], actions)
+        self.assertIn("Halo", cleaned)
+        self.assertNotIn("orca-actions", cleaned)
+        self.assertNotIn("{not valid json", cleaned)
+
+    def test_max_three_actions_cap(self):
+        items = [{"label": "A%d" % i, "payload": "p%d" % i} for i in range(5)]
+        text = "```orca-actions\n%s\n```" % json.dumps(items)
+        cleaned, actions = bridge.extract_watch_actions(text)
+        self.assertEqual(3, len(actions))
+        self.assertEqual(["p0", "p1", "p2"], [a["id"] for a in actions])
+
+    def test_style_normalization(self):
+        text = (
+            "```orca-actions\n"
+            '[{"label": "A", "style": "PRIMARY"}, {"label": "B", "style": "weird"}]\n'
+            "```"
+        )
+        _, actions = bridge.extract_watch_actions(text)
+        self.assertEqual("primary", actions[0]["style"])
+        self.assertEqual("default", actions[1]["style"])
+
+    def test_both_formats_combined(self):
+        text = (
+            "[action:One|one|primary]\n"
+            "middle\n"
+            "```orca-actions\n[{\"label\": \"Two\", \"payload\": \"two\"}]\n```"
+        )
+        cleaned, actions = bridge.extract_watch_actions(text)
+        self.assertEqual("middle", cleaned.strip())
+        self.assertEqual(["one", "two"], [a["id"] for a in actions])
+
+    def test_duplicate_derived_ids_get_unique_suffix(self):
+        text = "[action:Go|go]\n[action:Go Again|go]\n[action:Go Third|go]"
+        _, actions = bridge.extract_watch_actions(text)
+        self.assertEqual(3, len(actions))
+        self.assertEqual(["go", "go-2", "go-3"], [a["id"] for a in actions])
+
+    def test_duplicate_explicit_ids_and_preexisting_suffix_never_collide(self):
+        items = [
+            {"id": "go-2", "label": "First", "payload": "one"},
+            {"id": "go", "label": "Second", "payload": "two"},
+            {"id": "go", "label": "Third", "payload": "three"},
+        ]
+        text = "```orca-actions\n%s\n```" % json.dumps(items)
+        _, actions = bridge.extract_watch_actions(text)
+        self.assertEqual(3, len(actions))
+        self.assertEqual(["go-2", "go", "go-3"], [a["id"] for a in actions])
+
+    def test_no_markers_returns_text_unchanged(self):
+        text = "biasa saja\n[action not a marker] dan ```json biasa```"
+        cleaned, actions = bridge.extract_watch_actions(text)
+        self.assertEqual(text, cleaned)
+        self.assertEqual([], actions)
+
+    def test_none_input(self):
+        self.assertEqual(("", []), bridge.extract_watch_actions(None))
+
+
+# ---------------------------------------------------------------------------
+# publish_to_ntfy: Actions / Tags / Priority headers
+# ---------------------------------------------------------------------------
+
+class PublishToNtfyHeadersTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        MockNtfyHandler.reset()
+        cls.ntfy_server, cls.ntfy_port = start_server(MockNtfyHandler)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ntfy_server.shutdown()
+        cls.ntfy_server.server_close()
+
+    def setUp(self):
+        MockNtfyHandler.reset()
+        self.config = make_config(self.ntfy_port)
+
+    def _last(self):
+        self.assertTrue(MockNtfyHandler.received, "nothing published to ntfy")
+        return MockNtfyHandler.received[-1]
+
+    def test_backward_compatible_without_extras(self):
+        bridge.publish_to_ntfy(self.config, "T", "hello")
+        headers = self._last()["headers"]
+        self.assertEqual("T", headers.get("Title"))
+        self.assertEqual("hello", self._last()["body"])
+        self.assertNotIn("Actions", headers)
+        self.assertNotIn("Tags", headers)
+        self.assertNotIn("Priority", headers)
+
+    def test_actions_header_json_broadcast_format(self):
+        actions = [
+            {"id": "allow", "label": "Setuju", "payload": "allow", "style": "primary"},
+            {"id": "deny", "label": "Tolak", "payload": "deny", "style": "danger"},
+        ]
+        bridge.publish_to_ntfy(self.config, "T", "m", actions=actions)
+        header = self._last()["headers"].get("Actions")
+        self.assertIsNotNone(header)
+        header.encode("ascii")  # must be pure ASCII for HTTP/1.1 headers
+        parsed = json.loads(header)
+        self.assertEqual(
+            [
+                {
+                    "action": "broadcast",
+                    "label": "Setuju",
+                    "extras": {
+                        "action_id": "allow",
+                        "payload": "allow",
+                        "style": "primary",
+                    },
+                    "clear": True,
+                },
+                {
+                    "action": "broadcast",
+                    "label": "Tolak",
+                    "extras": {
+                        "action_id": "deny",
+                        "payload": "deny",
+                        "style": "danger",
+                    },
+                    "clear": True,
+                },
+            ],
+            parsed,
+        )
+
+    def test_actions_header_capped_at_three(self):
+        actions = [
+            {"id": "a%d" % i, "label": "L%d" % i, "payload": "p"} for i in range(5)
+        ]
+        bridge.publish_to_ntfy(self.config, "T", "m", actions=actions)
+        parsed = json.loads(self._last()["headers"].get("Actions"))
+        self.assertEqual(3, len(parsed))
+        self.assertEqual(["a0", "a1", "a2"], [a["extras"]["action_id"] for a in parsed])
+
+    def test_action_values_preserve_quotes_punctuation_and_prevent_header_injection(self):
+        actions = [
+            {
+                "id": "x,y=z\r\nEvil",
+                "label": "Don't deploy \"prod\", now; ok=1\r\n",
+                "payload": "p,q;=r's\"t",
+            }
+        ]
+        bridge.publish_to_ntfy(self.config, "T", "m", actions=actions)
+        header = self._last()["headers"].get("Actions")
+        self.assertIsNotNone(header)
+        header.encode("ascii")
+        self.assertNotIn("\r", header)
+        self.assertNotIn("\n", header)
+        parsed = json.loads(header)
+        self.assertEqual(1, len(parsed))
+        self.assertEqual("Don't deploy \"prod\", now; ok=1", parsed[0]["label"])
+        self.assertEqual("x,y=z\r\nEvil", parsed[0]["extras"]["action_id"])
+        self.assertEqual("p,q;=r's\"t", parsed[0]["extras"]["payload"])
+
+    def test_action_values_preserve_unicode_and_emoji_as_ascii_json(self):
+        actions = [
+            {"id": "ok", "label": "✅ Setuju", "payload": "deploy 🚀", "style": "primary"},
+            {"id": "no", "label": "❌ Don't run", "payload": "batal — tunda", "style": "danger"},
+        ]
+        bridge.publish_to_ntfy(self.config, "T", "m", actions=actions)
+        header = self._last()["headers"].get("Actions")
+        self.assertIsNotNone(header)
+        header.encode("ascii")  # pure ASCII escapes, never latin-1 '?' replacement
+        self.assertNotIn("?", header)
+        parsed = json.loads(header)
+        self.assertEqual("✅ Setuju", parsed[0]["label"])
+        self.assertEqual("deploy 🚀", parsed[0]["extras"]["payload"])
+        self.assertEqual("❌ Don't run", parsed[1]["label"])
+        self.assertEqual("batal — tunda", parsed[1]["extras"]["payload"])
+
+    def test_format_actions_header_deduplicates_explicit_and_derived_ids(self):
+        actions = [
+            {"id": "run-2", "label": "First", "payload": "run"},
+            {"id": "run", "label": "Second", "payload": "run"},
+            {"label": "Third", "payload": "run"},
+        ]
+        parsed = json.loads(bridge.format_actions_header(actions))
+        self.assertEqual(
+            ["run-2", "run", "run-3"],
+            [entry["extras"]["action_id"] for entry in parsed],
+        )
+
+    def test_tags_header(self):
+        bridge.publish_to_ntfy(self.config, "T", "m", tags=["needs-attention", "urgent"])
+        self.assertEqual("needs-attention, urgent", self._last()["headers"].get("Tags"))
+
+    def test_tags_sanitized(self):
+        bridge.publish_to_ntfy(self.config, "T", "m", tags=["a,b\r\nc"])
+        header = self._last()["headers"].get("Tags")
+        self.assertEqual("a b c", header)
+        self.assertNotIn("\r", header)
+
+    def test_priority_header_accepts_int_and_string(self):
+        bridge.publish_to_ntfy(self.config, "T", "m", priority=3)
+        self.assertEqual("3", self._last()["headers"].get("Priority"))
+        bridge.publish_to_ntfy(self.config, "T", "m", priority="5")
+        self.assertEqual("5", self._last()["headers"].get("Priority"))
+
+    def test_priority_out_of_range_or_invalid_ignored(self):
+        bridge.publish_to_ntfy(self.config, "T", "m", priority=9)
+        self.assertNotIn("Priority", self._last()["headers"])
+        bridge.publish_to_ntfy(self.config, "T", "m", priority="high")
+        self.assertNotIn("Priority", self._last()["headers"])
+
+    def test_empty_actions_and_tags_emit_no_headers(self):
+        bridge.publish_to_ntfy(self.config, "T", "m", actions=[], tags=[])
+        headers = self._last()["headers"]
+        self.assertNotIn("Actions", headers)
+        self.assertNotIn("Tags", headers)
+
+
+# ---------------------------------------------------------------------------
+# process_webhook: actions + needs-attention tag only on the last chunk
+# ---------------------------------------------------------------------------
+
+class ProcessWebhookActionsTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        MockNtfyHandler.reset()
+        cls.ntfy_server, cls.ntfy_port = start_server(MockNtfyHandler)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ntfy_server.shutdown()
+        cls.ntfy_server.server_close()
+
+    def setUp(self):
+        MockNtfyHandler.reset()
+
+    def _payload(self):
+        return {"bot": "betmen", "source": "orca-wear", "via": "voice", "text": "hi"}
+
+    def _set_reply(self, config, reply):
+        config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c", "print(" + json.dumps(reply) + ")"
+        ]
+
+    def test_actions_and_tag_only_on_last_chunk(self):
+        actions = [
+            {"id": "allow", "label": "Setuju", "payload": "allow", "style": "primary"},
+            {"id": "deny", "label": "Tolak", "payload": "deny", "style": "danger"},
+        ]
+        reply = (
+            ("word " * 60).strip()
+            + "\n\n```orca-actions\n" + json.dumps(actions) + "\n```"
+        )
+        config = make_config(self.ntfy_port, max_reply_chars=100, max_reply_chunks=10)
+        self._set_reply(config, reply)
+        bridge.process_webhook(config, self._payload())
+        received = MockNtfyHandler.received
+        self.assertGreater(len(received), 1, "expected a multi-chunk reply")
+        for index, message in enumerate(received):
+            self.assertNotIn("orca-actions", message["body"])
+            self.assertNotIn("[action:", message["body"])
+            self.assertNotIn("Setuju", message["body"])
+            if index < len(received) - 1:
+                self.assertNotIn("Actions", message["headers"])
+                self.assertNotIn("Tags", message["headers"])
+            else:
+                parsed_actions = json.loads(message["headers"].get("Actions"))
+                self.assertEqual(2, len(parsed_actions))
+                self.assertEqual("Setuju", parsed_actions[0]["label"])
+                self.assertEqual("allow", parsed_actions[0]["extras"]["action_id"])
+                self.assertEqual("deny", parsed_actions[1]["extras"]["action_id"])
+                self.assertEqual("needs-attention", message["headers"].get("Tags"))
+
+    def test_single_chunk_reply_carries_actions(self):
+        reply = "Deploy OK?\n[action:Setuju|allow|primary]\n[action:Tolak|deny|danger]"
+        config = make_config(self.ntfy_port)
+        self._set_reply(config, reply)
+        bridge.process_webhook(config, self._payload())
+        received = MockNtfyHandler.received
+        self.assertEqual(1, len(received))
+        self.assertEqual("Deploy OK?", received[0]["body"])
+        parsed_actions = json.loads(received[0]["headers"].get("Actions"))
+        self.assertEqual(2, len(parsed_actions))
+        self.assertEqual("broadcast", parsed_actions[0]["action"])
+        self.assertEqual("allow", parsed_actions[0]["extras"]["action_id"])
+        self.assertEqual("primary", parsed_actions[0]["extras"]["style"])
+        self.assertEqual("danger", parsed_actions[1]["extras"]["style"])
+        self.assertEqual("needs-attention", received[0]["headers"].get("Tags"))
+
+    def test_reply_without_actions_has_no_action_headers(self):
+        config = make_config(self.ntfy_port)
+        self._set_reply(config, "plain reply")
+        bridge.process_webhook(config, self._payload())
+        headers = MockNtfyHandler.received[-1]["headers"]
+        self.assertNotIn("Actions", headers)
+        self.assertNotIn("Tags", headers)
+
+
+# ---------------------------------------------------------------------------
+# /webhook: actionId -> ORCA_ACTION_ID env for command bots
+# ---------------------------------------------------------------------------
+
+class WebhookActionIdTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        MockNtfyHandler.reset()
+        cls.ntfy_server, cls.ntfy_port = start_server(MockNtfyHandler)
+        cls.config = make_config(cls.ntfy_port)
+        cls.server, cls.port = start_server(bridge.BridgeHandler, cls.config)
+        cls.base = "http://127.0.0.1:%d" % cls.port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.ntfy_server.shutdown()
+        cls.ntfy_server.server_close()
+
+    def setUp(self):
+        MockNtfyHandler.reset()
+        self.config["bots"]["betmen"]["argv"] = [
+            sys.executable, "-c",
+            "import os, sys; "
+            "sys.stdout.write('[' + (os.environ.get('ORCA_ACTION_ID') or '') + ']')",
+        ]
+
+    def _post(self, extra):
+        payload = {"bot": "betmen", "source": "orca-wear", "via": "voice", "text": "tap"}
+        payload.update(extra)
+        status, body = http_post(self.base + "/webhook", payload, token="global-secret")
+        self.assertEqual(202, status)
+        self.assertTrue(body["queued"])
+        self.assertTrue(
+            MockNtfyHandler.event.wait(timeout=15),
+            "timed out waiting for ntfy publish",
+        )
+        return MockNtfyHandler.received[-1]["body"]
+
+    def test_action_id_camel_case_forwarded_as_env(self):
+        self.assertEqual("[allow-123]", self._post({"actionId": "allow-123"}))
+
+    def test_action_id_snake_case_forwarded_as_env(self):
+        self.assertEqual("[deny-9]", self._post({"action_id": "deny-9"}))
+
+    def test_missing_action_id_yields_empty_env(self):
+        self.assertEqual("[]", self._post({}))
 
 
 if __name__ == "__main__":

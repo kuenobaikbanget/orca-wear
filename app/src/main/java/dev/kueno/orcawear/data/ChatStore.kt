@@ -2,6 +2,7 @@ package dev.kueno.orcawear.data
 
 import dev.kueno.orcawear.model.AppSettings
 import dev.kueno.orcawear.model.ChatMessage
+import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.PersistedStoreData
 import dev.kueno.orcawear.model.SendStatus
 import kotlinx.serialization.json.Json
@@ -153,18 +154,124 @@ class ChatStore(
         saveToDisk(state)
     }
 
+    /**
+     * Atomically checks that [messageId] exists under [botId] with
+     * `resolvedActionId == null`, sets [ChatMessage.resolvedActionId] to
+     * [actionId], clears [ChatMessage.needsAttention], and persists in a single
+     * synchronized disk write.
+     *
+     * @return true when this call transitioned the message from unresolved to
+     * resolved; false when the message does not exist or was already resolved
+     * (leaving state untouched with zero disk writes)
+     */
+    fun tryMarkActionResolved(
+        botId: String,
+        messageId: String,
+        actionId: String
+    ): Boolean = synchronized(lock) {
+        val current = state.messagesByBot[botId].orEmpty()
+        val index = current.indexOfFirst { it.id == messageId }
+        if (index < 0 || current[index].resolvedActionId != null) {
+            return@synchronized false
+        }
+        val updatedList = current.toMutableList().apply {
+            this[index] = this[index].copy(resolvedActionId = actionId, needsAttention = false)
+        }
+        val updatedMap = state.messagesByBot.toMutableMap().apply {
+            put(botId, updatedList)
+        }
+        state = state.copy(messagesByBot = updatedMap)
+        saveToDisk(state)
+        true
+    }
+
+    /**
+     * Atomically marks one action on a message as resolved: sets
+     * [ChatMessage.resolvedActionId] and clears [ChatMessage.needsAttention] on
+     * that message and persists in a single disk write.
+     *
+     * @return the updated message list for [botId] (unchanged when the message id
+     * does not exist)
+     */
+    fun markActionResolved(
+        botId: String,
+        messageId: String,
+        actionId: String
+    ): List<ChatMessage> = synchronized(lock) {
+        val current = state.messagesByBot[botId].orEmpty()
+        val updatedList = current.map { msg ->
+            if (msg.id == messageId) {
+                msg.copy(resolvedActionId = actionId, needsAttention = false)
+            } else {
+                msg
+            }
+        }
+        val updatedMap = state.messagesByBot.toMutableMap().apply {
+            put(botId, updatedList)
+        }
+        state = state.copy(messagesByBot = updatedMap)
+        saveToDisk(state)
+        updatedList
+    }
+
+    /**
+     * Bot ids that have at least one BOT message still needing attention: an
+     * unresolved actionable message (`actions` non-empty and `resolvedActionId`
+     * null) or any message flagged `needsAttention`.
+     */
+    fun getPendingAttentionBotIds(): Set<String> = synchronized(lock) {
+        state.messagesByBot.entries
+            .filter { (_, messages) ->
+                messages.any { msg ->
+                    msg.sender == MessageSender.BOT &&
+                        ((msg.actions.isNotEmpty() && msg.resolvedActionId == null) || msg.needsAttention)
+                }
+            }
+            .map { it.key }
+            .toSet()
+    }
+
     fun getUnreadCounts(): Map<String, Int> = synchronized(lock) {
         state.unreadCountsByBot
     }
 
+    /**
+     * Atomically clears the unread count for [botId] and clears
+     * [ChatMessage.needsAttention] on non-action BOT messages (`actions.isEmpty()`)
+     * of [botId] so high-priority / tagged alerts do not remain flagged forever
+     * once the user opens the thread. Unresolved actionable messages
+     * (`actions.isNotEmpty() && resolvedActionId == null`) keep their pending
+     * attention state.
+     */
     fun clearUnread(botId: String) = synchronized(lock) {
-        if (state.unreadCountsByBot.containsKey(botId)) {
-            val updated = state.unreadCountsByBot.toMutableMap().apply {
-                remove(botId)
+        val hadUnread = state.unreadCountsByBot.containsKey(botId)
+        val currentMessages = state.messagesByBot[botId].orEmpty()
+        var clearedNonActionAttention = false
+        val updatedMessages = currentMessages.map { msg ->
+            if (msg.sender == MessageSender.BOT && msg.actions.isEmpty() && msg.needsAttention) {
+                clearedNonActionAttention = true
+                msg.copy(needsAttention = false)
+            } else {
+                msg
             }
-            state = state.copy(unreadCountsByBot = updated)
-            saveToDisk(state)
         }
+        if (!hadUnread && !clearedNonActionAttention) return@synchronized
+
+        val updatedUnread = if (hadUnread) {
+            state.unreadCountsByBot.toMutableMap().apply { remove(botId) }
+        } else {
+            state.unreadCountsByBot
+        }
+        val updatedMessagesByBot = if (clearedNonActionAttention) {
+            state.messagesByBot.toMutableMap().apply { put(botId, updatedMessages) }
+        } else {
+            state.messagesByBot
+        }
+        state = state.copy(
+            unreadCountsByBot = updatedUnread,
+            messagesByBot = updatedMessagesByBot
+        )
+        saveToDisk(state)
     }
 
     fun getLastNtfyEventTimeSec(): Long = synchronized(lock) {
