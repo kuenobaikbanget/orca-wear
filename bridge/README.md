@@ -111,7 +111,9 @@ style to `default`, id is auto-derived from the slugified payload/label):
 - Malformed JSON inside an `orca-actions` block fails safe: the block is dropped
   and no actions are published.
 - Each action is published as
-  `broadcast, <label>, extras.action_id=<id>, extras.payload=<payload>, extras.style=<style>, clear=true`.
+  `broadcast, <label>, extras.action_id=<id>, extras.payload=<payload>, extras.style=<style>, clear=true`;
+  multiple actions are joined with `"; "` in a single `Actions` header (commas
+  separate parameters within one action, so they cannot separate actions).
 
 When the watch user taps a button, the app posts back to `/webhook` with
 `"actionId": "<id>"` (or `"action_id"`); the bridge forwards it to `command` bots

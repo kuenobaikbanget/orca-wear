@@ -1446,7 +1446,7 @@ class PublishToNtfyHeadersTest(unittest.TestCase):
         header = self._last()["headers"].get("Actions")
         self.assertEqual(
             "broadcast, Setuju, extras.action_id=allow, extras.payload=allow, "
-            "extras.style=primary, clear=true, "
+            "extras.style=primary, clear=true; "
             "broadcast, Tolak, extras.action_id=deny, extras.payload=deny, "
             "extras.style=danger, clear=true",
             header,

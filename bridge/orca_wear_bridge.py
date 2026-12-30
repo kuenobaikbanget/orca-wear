@@ -666,9 +666,11 @@ def format_actions_header(actions):
 
     Each action becomes
     `broadcast, <label>, extras.action_id=<id>, extras.payload=<payload>,
-    extras.style=<style>, clear=true`; multiple actions share one
-    comma-separated header. Capped at MAX_WATCH_ACTIONS (ntfy's hard limit
-    of 3). Returns "" when there is nothing to send.
+    extras.style=<style>, clear=true`; distinct actions are joined with "; "
+    in one header — commas separate parameters within a single action, so a
+    comma join would make ntfy reject multi-action headers. Capped at
+    MAX_WATCH_ACTIONS (ntfy's hard limit of 3). Returns "" when there is
+    nothing to send.
     """
     if not isinstance(actions, (list, tuple)):
         return ""
@@ -701,7 +703,7 @@ def format_actions_header(actions):
                 _action_value_safe(_normalize_action_style(item.get("style"))),
             )
         )
-    return ", ".join(parts)
+    return "; ".join(parts)
 
 
 def _tag_safe(tag):
