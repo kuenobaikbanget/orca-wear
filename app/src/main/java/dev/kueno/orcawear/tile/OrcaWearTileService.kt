@@ -91,15 +91,14 @@ class OrcaWearTileService : TileService() {
     }
 
     /**
-     * Live per-bot state for the Tile: persisted unread counts from ChatStore plus
-     * attention flags. Stage 2 plugs `store.getPendingAttentionBotIds()` into
-     * [TileBotState.needsAttention] here.
+     * Live per-bot state for the Tile: persisted unread counts and pending
+     * attention flags from [ChatStore].
      */
     private fun loadTileBotStates(): List<TileBotState> {
         val context = applicationContext
         val store = ChatStore(File(context.filesDir, ChatStore.STORE_FILENAME))
         val unreadCounts = store.getUnreadCounts()
-        val attentionBotIds: Set<String> = emptySet()
+        val attentionBotIds = store.getPendingAttentionBotIds()
         return loadTileBots().map { bot ->
             TileBotState(
                 bot = bot,

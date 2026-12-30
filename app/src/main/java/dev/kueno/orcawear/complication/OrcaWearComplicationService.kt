@@ -44,29 +44,29 @@ class OrcaWearComplicationService : SuspendingComplicationDataSourceService() {
             targetBotId = null,
             targetBotName = "Orca"
         )
-        return buildComplicationData(type, preview)
-            ?: buildComplicationData(ComplicationType.SHORT_TEXT, preview)!!
+        return buildComplicationData(type, preview, includeTapAction = false)
+            ?: buildComplicationData(ComplicationType.SHORT_TEXT, preview, includeTapAction = false)!!
     }
 
     /**
-     * Reads the current config + persisted unread counts and folds them into a
-     * [ComplicationSummary]. Stage 2 passes `store.getPendingAttentionBotIds()`
-     * as [attentionBotIds] here.
+     * Reads the current config + persisted unread counts & pending attention bot ids
+     * and folds them into a [ComplicationSummary].
      */
     internal fun loadSummary(): ComplicationSummary {
         val context = applicationContext
         val bots = ConfigLoader.load(context).config.bots
         val store = ChatStore(File(context.filesDir, ChatStore.STORE_FILENAME))
         val unreadCountsByBot = store.getUnreadCounts()
-        val attentionBotIds: Set<String> = emptySet()
+        val attentionBotIds = store.getPendingAttentionBotIds()
         return ComplicationStateFormatter.summarize(bots, unreadCountsByBot, attentionBotIds)
     }
 
     private fun buildComplicationData(
         type: ComplicationType,
-        summary: ComplicationSummary
+        summary: ComplicationSummary,
+        includeTapAction: Boolean = true
     ): ComplicationData? {
-        val tapAction = buildTapAction(summary)
+        val tapAction = if (includeTapAction) buildTapAction(summary) else null
         val contentDescription = PlainComplicationText.Builder(
             ComplicationStateFormatter.contentDescription(summary)
         ).build()
@@ -77,12 +77,14 @@ class OrcaWearComplicationService : SuspendingComplicationDataSourceService() {
             ComplicationStateFormatter.shortTitle(summary)
         ).build()
         val orcaIcon = Icon.createWithResource(this, R.drawable.ic_notification_orca)
+        val monochromaticImage = MonochromaticImage.Builder(orcaIcon).build()
         return when (type) {
             ComplicationType.SHORT_TEXT -> ShortTextComplicationData.Builder(
                 shortText,
                 contentDescription
             )
                 .setTitle(shortTitle)
+                .setMonochromaticImage(monochromaticImage)
                 .setTapAction(tapAction)
                 .build()
 
@@ -94,11 +96,12 @@ class OrcaWearComplicationService : SuspendingComplicationDataSourceService() {
             )
                 .setText(shortText)
                 .setTitle(shortTitle)
+                .setMonochromaticImage(monochromaticImage)
                 .setTapAction(tapAction)
                 .build()
 
             ComplicationType.MONOCHROMATIC_IMAGE -> MonochromaticImageComplicationData.Builder(
-                MonochromaticImage.Builder(orcaIcon).build(),
+                monochromaticImage,
                 contentDescription
             )
                 .setTapAction(tapAction)

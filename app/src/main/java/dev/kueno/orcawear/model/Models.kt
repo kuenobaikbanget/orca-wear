@@ -2,6 +2,7 @@ package dev.kueno.orcawear.model
 
 import androidx.compose.runtime.Immutable
 import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 @Immutable
@@ -105,6 +106,7 @@ data class PersistedStoreData(
     val unreadCountsByBot: Map<String, Int> = emptyMap()
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class WebhookPayload(
     val bot: String,

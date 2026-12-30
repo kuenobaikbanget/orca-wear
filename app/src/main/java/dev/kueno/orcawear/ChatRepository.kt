@@ -2,6 +2,7 @@ package dev.kueno.orcawear
 
 import android.app.Application
 import androidx.wear.tiles.TileService
+import dev.kueno.orcawear.complication.ComplicationUpdater
 import dev.kueno.orcawear.data.ChatStore
 import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.data.ConfigSource
@@ -174,6 +175,7 @@ class ChatRepository(private val application: Application) {
                     runCatching {
                         TileService.getUpdater(application).requestUpdate(OrcaWearTileService::class.java)
                     }
+                    ComplicationUpdater.requestUpdate(application)
                     restartStreamIfActive()
                 }
             }
@@ -421,21 +423,24 @@ class ChatRepository(private val application: Application) {
 
     fun selectBot(botId: String) {
         scope.launch {
-            val target = _state.value.config.bots
+            val previous = _state.value
+            val target = previous.config.bots
                 .firstOrNull { it.id.equals(botId, ignoreCase = true) }
                 ?: return@launch
             store.updateSettings { it.copy(activeBotId = target.id) }
             store.clearUnread(target.id)
-            val botIds = _state.value.config.bots.map { it.id }
+            val botIds = previous.config.bots.map { it.id }
             _state.update { state ->
                 state.copy(
                     settings = store.getSettings(),
                     activeBotId = target.id,
                     messages = store.getMessages(target.id),
                     messageCounts = store.getMessageCounts(botIds),
-                    unreadCountsByBot = store.getUnreadCounts()
+                    unreadCountsByBot = store.getUnreadCounts(),
+                    pendingAttentionBotIds = store.getPendingAttentionBotIds()
                 )
             }
+            requestSurfacesUpdateIfRelevant(previous, _state.value)
             haptics.play(HapticCue.TAP)
         }
     }
@@ -623,7 +628,7 @@ class ChatRepository(private val application: Application) {
         awaitingReplyTimeoutJobs[botId]?.cancel()
         val previous = _state.value
         _state.update { it.copy(awaitingReplyBotIds = it.awaitingReplyBotIds + botId) }
-        requestTileUpdateIfRelevant(previous, _state.value)
+        requestSurfacesUpdateIfRelevant(previous, _state.value)
         awaitingReplyTimeoutJobs[botId] = scope.launch {
             delay(AWAITING_REPLY_TIMEOUT_MS)
             clearAwaitingReply(botId)
@@ -634,7 +639,7 @@ class ChatRepository(private val application: Application) {
         awaitingReplyTimeoutJobs.remove(botId)?.cancel()
         val previous = _state.value
         _state.update { it.copy(awaitingReplyBotIds = it.awaitingReplyBotIds - botId) }
-        requestTileUpdateIfRelevant(previous, _state.value)
+        requestSurfacesUpdateIfRelevant(previous, _state.value)
     }
 
     // --- Message actions (Allow / Deny / choices) -----------------------------
@@ -710,25 +715,29 @@ class ChatRepository(private val application: Application) {
                 pendingAttentionBotIds = pendingAttention
             )
         }
-        requestTileUpdateIfRelevant(current, _state.value)
+        requestSurfacesUpdateIfRelevant(current, _state.value)
     }
 
     /**
-     * Asks Wear OS to re-render the Tile whenever a tile-visible field changed:
-     * unread counts, pending-attention bots or awaiting-reply bots. Wrapped in
-     * runCatching so a tile failure can never break chat flow.
+     * Asks Wear OS to re-render the Tile and Watch Face Complication whenever
+     * unread counts, pending-attention bots or awaiting-reply bots changed.
+     * Wrapped in runCatching so surface-update failures never break chat flow.
      */
-    private fun requestTileUpdateIfRelevant(
+    private fun requestSurfacesUpdateIfRelevant(
         previous: ChatRepositoryState,
         current: ChatRepositoryState
     ) {
-        if (previous.unreadCountsByBot != current.unreadCountsByBot ||
-            previous.pendingAttentionBotIds != current.pendingAttentionBotIds ||
-            previous.awaitingReplyBotIds != current.awaitingReplyBotIds
-        ) {
+        val attentionChanged =
+            previous.unreadCountsByBot != current.unreadCountsByBot ||
+                previous.pendingAttentionBotIds != current.pendingAttentionBotIds
+        val awaitingChanged = previous.awaitingReplyBotIds != current.awaitingReplyBotIds
+        if (attentionChanged || awaitingChanged) {
             runCatching {
                 TileService.getUpdater(application).requestUpdate(OrcaWearTileService::class.java)
             }
+        }
+        if (attentionChanged) {
+            ComplicationUpdater.requestUpdate(application)
         }
     }
 
