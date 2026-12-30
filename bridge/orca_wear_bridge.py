@@ -353,6 +353,17 @@ def _normalize_action_style(style):
     return value if value in ALLOWED_ACTION_STYLES else "default"
 
 
+def _unique_action_id(base_id, seen_ids):
+    """Return a unique action id not yet in seen_ids, appending -2, -3, ... on collision."""
+    candidate = base_id
+    suffix = 2
+    while candidate in seen_ids:
+        candidate = "%s-%d" % (base_id, suffix)
+        suffix += 1
+    seen_ids.add(candidate)
+    return candidate
+
+
 def _normalize_watch_action(item, seen_ids):
     """Normalize one action dict; returns None when unusable (no label)."""
     if not isinstance(item, dict):
@@ -361,14 +372,11 @@ def _normalize_watch_action(item, seen_ids):
     if not label:
         return None
     payload = str(item.get("payload") or "").strip()
-    action_id = str(item.get("id") or "").strip()
+    raw_id = str(item.get("id") or "").strip()
     if not payload:
-        payload = action_id or label
-    if not action_id:
-        action_id = _slugify(payload)
-        if action_id in seen_ids:
-            action_id = "%s-%d" % (_slugify(payload), len(seen_ids))
-    seen_ids.add(action_id)
+        payload = raw_id or label
+    base_id = raw_id or _slugify(payload)
+    action_id = _unique_action_id(base_id, seen_ids)
     return {
         "id": action_id,
         "label": label,
@@ -648,62 +656,39 @@ def _header_safe(value):
         return value.encode("latin-1", "replace").decode("latin-1")
 
 
-def _action_value_safe(value):
-    """Make a value safe inside an ntfy header value.
-
-    Strips CR/LF (header injection) and neutralizes the list separators
-    (`,`, `;`) and the extras separator (`=`) so action formatting can never
-    break the header or smuggle in extra fields.
-    """
-    text = str(value if value is not None else "")
-    text = re.sub(r"[\r\n]+", " ", text)
-    text = re.sub(r"[,;=]", "-", text)
-    return text.strip()
-
-
 def format_actions_header(actions):
-    """Build the ntfy `Actions` header value of broadcast actions.
+    """Build the ntfy `Actions` header value as a pure-ASCII JSON array.
 
-    Each action becomes
-    `broadcast, <label>, extras.action_id=<id>, extras.payload=<payload>,
-    extras.style=<style>, clear=true`; distinct actions are joined with "; "
-    in one header — commas separate parameters within a single action, so a
-    comma join would make ntfy reject multi-action headers. Capped at
+    Uses ntfy's JSON array syntax (`[{"action": "broadcast", ...}]`) with
+    `ensure_ascii=True`, so the resulting HTTP header is pure ASCII (safe for
+    `latin-1` / HTTP/1.1), immune to `,;=`, quotes, and CR/LF header injection,
+    and preserves Unicode/emoji labels and payloads losslessly. Capped at
     MAX_WATCH_ACTIONS (ntfy's hard limit of 3). Returns "" when there is
     nothing to send.
     """
     if not isinstance(actions, (list, tuple)):
         return ""
-    parts = []
+    entries = []
     seen_ids = set()
-    for index, item in enumerate(actions):
-        if len(parts) >= MAX_WATCH_ACTIONS:
+    for item in actions:
+        if len(entries) >= MAX_WATCH_ACTIONS:
             break
-        if not isinstance(item, dict):
+        normalized = _normalize_watch_action(item, seen_ids)
+        if normalized is None:
             continue
-        label = str(item.get("label") or "").strip()
-        if not label:
-            continue
-        payload = str(item.get("payload") or "").strip()
-        action_id = str(item.get("id") or "").strip()
-        if not payload:
-            payload = action_id or label
-        if not action_id:
-            action_id = _slugify(payload)
-            if action_id in seen_ids:
-                action_id = "%s-%d" % (_slugify(payload), index)
-        seen_ids.add(action_id)
-        parts.append(
-            "broadcast, %s, extras.action_id=%s, extras.payload=%s, "
-            "extras.style=%s, clear=true"
-            % (
-                _action_value_safe(label),
-                _action_value_safe(action_id),
-                _action_value_safe(payload),
-                _action_value_safe(_normalize_action_style(item.get("style"))),
-            )
-        )
-    return "; ".join(parts)
+        entries.append({
+            "action": "broadcast",
+            "label": normalized["label"],
+            "extras": {
+                "action_id": normalized["id"],
+                "payload": normalized["payload"],
+                "style": normalized["style"],
+            },
+            "clear": True,
+        })
+    if not entries:
+        return ""
+    return json.dumps(entries, ensure_ascii=True)
 
 
 def _tag_safe(tag):
@@ -731,7 +716,7 @@ def publish_to_ntfy(config, title, message, actions=None, tags=None, priority=No
     }
     actions_header = format_actions_header(actions)
     if actions_header:
-        headers["Actions"] = _header_safe(actions_header)
+        headers["Actions"] = actions_header
     clean_tags = [tag for tag in (_tag_safe(t) for t in (tags or [])) if tag]
     if clean_tags:
         headers["Tags"] = _header_safe(", ".join(clean_tags))

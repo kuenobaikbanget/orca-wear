@@ -16,6 +16,7 @@ import androidx.wear.watchface.complications.data.SmallImageType
 import androidx.wear.watchface.complications.datasource.ComplicationRequest
 import androidx.wear.watchface.complications.datasource.SuspendingComplicationDataSourceService
 import dev.kueno.orcawear.MainActivity
+import dev.kueno.orcawear.OrcaWearApplication
 import dev.kueno.orcawear.R
 import dev.kueno.orcawear.data.ChatStore
 import dev.kueno.orcawear.data.ConfigLoader
@@ -55,7 +56,8 @@ class OrcaWearComplicationService : SuspendingComplicationDataSourceService() {
     internal fun loadSummary(): ComplicationSummary {
         val context = applicationContext
         val bots = ConfigLoader.load(context).config.bots
-        val store = ChatStore(File(context.filesDir, ChatStore.STORE_FILENAME))
+        val store = (context as? OrcaWearApplication)?.chatRepository?.store
+            ?: ChatStore(File(context.filesDir, ChatStore.STORE_FILENAME))
         val unreadCountsByBot = store.getUnreadCounts()
         val attentionBotIds = store.getPendingAttentionBotIds()
         return ComplicationStateFormatter.summarize(bots, unreadCountsByBot, attentionBotIds)

@@ -227,17 +227,34 @@ class TileResourcesVersionTest {
     }
 
     @Test
-    fun `tile header is ORCA when all clear and ORCA bullet N BARU with unread`() {
+    fun `hasAttention detects whether any shown bot needs attention`() {
+        assertFalse(TileLiveStatus.hasAttention(emptyList()))
+        assertFalse(TileLiveStatus.hasAttention(listOf(state("cola", unread = 2, attention = false))))
+        assertTrue(
+            TileLiveStatus.hasAttention(
+                listOf(state("cola", unread = 0, attention = false), state("betmen", unread = 0, attention = true))
+            )
+        )
+    }
+
+    @Test
+    fun `tile header shows ORCA when clear, ORCA bullet exclamation for attention-only, and count for unread`() {
         assertEquals("ORCA", TileLiveStatus.tileHeaderText(0))
+        assertEquals("ORCA", TileLiveStatus.tileHeaderText(0, hasAttention = false))
+        assertEquals("ORCA • !", TileLiveStatus.tileHeaderText(0, hasAttention = true))
         assertEquals("ORCA • 1 BARU", TileLiveStatus.tileHeaderText(1))
+        assertEquals("ORCA • 2 BARU", TileLiveStatus.tileHeaderText(2, hasAttention = true))
         assertEquals("ORCA • 12 BARU", TileLiveStatus.tileHeaderText(12))
         assertEquals("ORCA • 99+ BARU", TileLiveStatus.tileHeaderText(150))
     }
 
     @Test
-    fun `tile header color is cyan with unread and muted when idle`() {
+    fun `tile header color is cyan with unread, amber when attention-only, and muted when idle`() {
         assertEquals(TileLiveStatus.HEADER_IDLE_ARGB, TileLiveStatus.tileHeaderColorArgb(0))
+        assertEquals(TileLiveStatus.HEADER_IDLE_ARGB, TileLiveStatus.tileHeaderColorArgb(0, hasAttention = false))
+        assertEquals(TileLiveStatus.AMBER_ARGB, TileLiveStatus.tileHeaderColorArgb(0, hasAttention = true))
         assertEquals(TileLiveStatus.CYAN_ARGB, TileLiveStatus.tileHeaderColorArgb(3))
+        assertEquals(TileLiveStatus.CYAN_ARGB, TileLiveStatus.tileHeaderColorArgb(3, hasAttention = true))
     }
 
     @Test

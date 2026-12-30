@@ -429,4 +429,160 @@ class ChatStoreTest {
         store.markActionResolved("cola", "ntfy_evt1", "a1")
         assertTrue(store.getPendingAttentionBotIds().isEmpty())
     }
+
+    @Test
+    fun `clearUnread clears non-action needsAttention while preserving unresolved actions`() {
+        val (file, store) = newStore()
+        // Bot "cola" has a non-action high-priority message AND unread count = 1.
+        store.recordIncomingEvent(
+            message = incomingMessage(id = "alert1", botId = "cola", externalId = "a1")
+                .copy(needsAttention = true),
+            eventTimeSec = 10L,
+            incrementUnread = true
+        )
+        // Bot "betmen" has both a non-action alert and an unresolved actionable message.
+        store.recordIncomingEvent(
+            message = incomingMessage(id = "alert2", botId = "betmen", externalId = "a2")
+                .copy(needsAttention = true),
+            eventTimeSec = 11L,
+            incrementUnread = true
+        )
+        store.recordIncomingEvent(
+            message = incomingMessage(id = "act1", botId = "betmen", externalId = "a3").copy(
+                actions = listOf(ChatAction("approve", "Setuju", "approve pr 7")),
+                needsAttention = true
+            ),
+            eventTimeSec = 12L,
+            incrementUnread = true
+        )
+
+        assertEquals(setOf("cola", "betmen"), store.getPendingAttentionBotIds())
+
+        // Opening "cola" clears unread AND clears non-action attention in a single write.
+        val writesBefore = store.diskWriteCount
+        store.clearUnread("cola")
+        assertEquals(1, store.diskWriteCount - writesBefore)
+        assertEquals(0, store.getUnreadCounts()["cola"] ?: 0)
+        assertFalse(store.getMessages("cola").single().needsAttention)
+        assertEquals(setOf("betmen"), store.getPendingAttentionBotIds())
+
+        // Calling clearUnread again when nothing is pending must be a zero-write no-op.
+        val writesAfterCola = store.diskWriteCount
+        store.clearUnread("cola")
+        assertEquals(0, store.diskWriteCount - writesAfterCola)
+
+        // Opening "betmen" clears unread and non-action alert2, but keeps act1 pending.
+        store.clearUnread("betmen")
+        assertEquals(0, store.getUnreadCounts()["betmen"] ?: 0)
+        val betmenMsgs = store.getMessages("betmen").associateBy { it.id }
+        assertFalse(betmenMsgs.getValue("alert2").needsAttention)
+        assertTrue(betmenMsgs.getValue("act1").needsAttention)
+        assertNull(betmenMsgs.getValue("act1").resolvedActionId)
+        assertEquals(setOf("betmen"), store.getPendingAttentionBotIds())
+
+        // Verify persisted state across reload.
+        val reloaded = ChatStore(file)
+        assertEquals(setOf("betmen"), reloaded.getPendingAttentionBotIds())
+        assertFalse(reloaded.getMessages("cola").single().needsAttention)
+    }
+
+    @Test
+    fun `clearUnread clears non-action needsAttention even when unread count is already zero`() {
+        val (file, store) = newStore()
+        store.appendMessage(
+            incomingMessage(id = "alert1", botId = "cola", externalId = "a1")
+                .copy(needsAttention = true)
+        )
+        assertTrue(store.getUnreadCounts().isEmpty())
+        assertEquals(setOf("cola"), store.getPendingAttentionBotIds())
+
+        store.clearUnread("cola")
+        assertTrue(store.getPendingAttentionBotIds().isEmpty())
+        assertFalse(ChatStore(file).getMessages("cola").single().needsAttention)
+    }
+
+    @Test
+    fun `tryMarkActionResolved resolves atomically once and rejects duplicate attempts`() {
+        val (file, store) = newStore()
+        store.appendMessage(
+            incomingMessage(id = "m1", botId = "cola", externalId = "e1").copy(
+                actions = listOf(
+                    ChatAction("allow", "Setuju", "allow 1"),
+                    ChatAction("deny", "Tolak", "deny 1")
+                ),
+                needsAttention = true
+            )
+        )
+
+        // Missing message returns false with zero disk writes.
+        var writesBefore = store.diskWriteCount
+        assertFalse(store.tryMarkActionResolved("cola", "nonexistent", "allow"))
+        assertEquals(0, store.diskWriteCount - writesBefore)
+
+        // First attempt succeeds and persists in a single write.
+        writesBefore = store.diskWriteCount
+        assertTrue(store.tryMarkActionResolved("cola", "m1", "allow"))
+        assertEquals(1, store.diskWriteCount - writesBefore)
+        assertEquals("allow", store.getMessages("cola").single().resolvedActionId)
+        assertFalse(store.getMessages("cola").single().needsAttention)
+
+        // Second attempt returns false, does not overwrite resolvedActionId, and writes nothing.
+        writesBefore = store.diskWriteCount
+        assertFalse(store.tryMarkActionResolved("cola", "m1", "deny"))
+        assertEquals(0, store.diskWriteCount - writesBefore)
+        assertEquals("allow", store.getMessages("cola").single().resolvedActionId)
+
+        val reloaded = ChatStore(file)
+        assertEquals("allow", reloaded.getMessages("cola").single().resolvedActionId)
+        assertFalse(reloaded.getMessages("cola").single().needsAttention)
+    }
+
+    @Test
+    fun `persists outgoing actionId and actionPayload and omits them when null`() {
+        val (file, store) = newStore()
+        store.appendMessage(
+            ChatMessage(
+                id = "u-action",
+                botId = "cola",
+                sender = MessageSender.USER,
+                text = "Setuju",
+                timestampMs = 5_000L,
+                status = SendStatus.FAILED,
+                via = "action",
+                errorReason = "502",
+                actionId = "approve_42",
+                actionPayload = "approve pr 42"
+            )
+        )
+        store.appendMessage(
+            ChatMessage(
+                id = "u-plain",
+                botId = "cola",
+                sender = MessageSender.USER,
+                text = "Halo",
+                timestampMs = 6_000L,
+                status = SendStatus.SENT,
+                via = "voice"
+            )
+        )
+
+        val reloaded = ChatStore(file)
+        val messages = reloaded.getMessages("cola").associateBy { it.id }
+
+        val actionMsg = messages.getValue("u-action")
+        assertEquals("Setuju", actionMsg.text)
+        assertEquals("approve_42", actionMsg.actionId)
+        assertEquals("approve pr 42", actionMsg.actionPayload)
+
+        val plainMsg = messages.getValue("u-plain")
+        assertNull(plainMsg.actionId)
+        assertNull(plainMsg.actionPayload)
+
+        // Plain messages should not emit null actionId/actionPayload keys in JSON.
+        val rawJson = file.readText()
+        assertTrue(rawJson.contains(""""actionId":"approve_42""""))
+        assertTrue(rawJson.contains(""""actionPayload":"approve pr 42""""))
+        assertFalse(rawJson.contains(""""actionId":null"""))
+        assertFalse(rawJson.contains(""""actionPayload":null"""))
+    }
 }

@@ -395,10 +395,18 @@ class ChatRepository(private val application: Application) {
         val incomingMessage = buildIncomingMessage(event, targetBotId)
 
         val visibleInForeground = current.isAppInForeground && targetBotId == current.activeBotId
+        // If a non-action high-priority/tagged message arrives while the user is
+        // already viewing this bot's thread, mark it read immediately so it never
+        // leaves a stale attention flag once the user leaves the app.
+        val messageToStore = if (visibleInForeground && incomingMessage.actions.isEmpty()) {
+            incomingMessage.copy(needsAttention = false)
+        } else {
+            incomingMessage
+        }
         // Single atomic store mutation: message + seen-id + stream cursor + unread
         // counter are persisted in one disk write instead of up to three.
         val inserted = store.recordIncomingEvent(
-            message = incomingMessage,
+            message = messageToStore,
             eventTimeSec = event.time,
             incrementUnread = !visibleInForeground
         )
@@ -552,7 +560,13 @@ class ChatRepository(private val application: Application) {
             store.updateMessageStatus(bot.id, messageId, SendStatus.SENDING)
             markOutgoingNow()
             refreshStateFromStore()
-            dispatchWebhook(bot, target.copy(status = SendStatus.SENDING))
+            val (retryText, retryActionId) = retryDispatchArgs(target)
+            dispatchWebhook(
+                bot = bot,
+                message = target.copy(status = SendStatus.SENDING),
+                actionId = retryActionId,
+                text = retryText
+            )
         }
     }
 
@@ -673,9 +687,11 @@ class ChatRepository(private val application: Application) {
         val bot = _state.value.config.bots
             .firstOrNull { it.id.equals(botId, ignoreCase = true) }
             ?: return
-        val target = store.getMessages(bot.id).firstOrNull { it.id == messageId } ?: return
-        if (target.resolvedActionId != null) return // already resolved — no double trigger
-        store.markActionResolved(bot.id, messageId, actionId)
+        // Atomic check-and-mark inside ChatStore so rapid double-taps or concurrent
+        // UI + notification triggers can never both pass the unresolved guard.
+        if (!store.tryMarkActionResolved(bot.id, messageId, actionId)) return
+        // Dismiss any stale reply notification for this bot (covers in-app action taps too).
+        NotificationHelper.cancelReplyNotification(application, bot.id)
         store.clearUnread(bot.id)
         val outgoing = ChatMessage(
             id = UUID.randomUUID().toString(),
@@ -684,7 +700,9 @@ class ChatRepository(private val application: Application) {
             text = label,
             timestampMs = System.currentTimeMillis(),
             status = SendStatus.SENDING,
-            via = "action"
+            via = "action",
+            actionId = actionId,
+            actionPayload = payload
         )
         store.appendMessage(outgoing)
         markOutgoingNow()
@@ -813,6 +831,15 @@ class ChatRepository(private val application: Application) {
                 needsAttention = NtfyStreamParser.isNeedsAttention(event, actions)
             )
         }
+
+        /**
+         * Pure helper (unit-tested): resolves the `(text, actionId)` arguments
+         * passed to [dispatchWebhook] when retrying a failed outgoing message.
+         * Action messages resend their persisted [ChatMessage.actionPayload]
+         * (falling back to [ChatMessage.text]) and [ChatMessage.actionId].
+         */
+        internal fun retryDispatchArgs(message: ChatMessage): Pair<String, String?> =
+            (message.actionPayload ?: message.text) to message.actionId
 
         /**
          * Pure decision helper (unit-tested): whether the background

@@ -1,9 +1,11 @@
 package dev.kueno.orcawear
 
 import dev.kueno.orcawear.model.BackgroundNotifyMode
+import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.NtfyAction
 import dev.kueno.orcawear.model.NtfyEvent
+import dev.kueno.orcawear.model.SendStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -128,5 +130,36 @@ class ChatRepositoryTest {
         val event = NtfyEvent(id = "e2", time = 0L, event = "message", topic = "t", message = "hi")
         val msg = ChatRepository.buildIncomingMessage(event, "cola", nowMs = 123_456L)
         assertEquals(123_456L, msg.timestampMs)
+    }
+
+    @Test
+    fun `retryDispatchArgs preserves actionPayload and actionId for failed action messages`() {
+        val failedAction = ChatMessage(
+            id = "u1",
+            botId = "cola",
+            sender = MessageSender.USER,
+            text = "Setuju",
+            timestampMs = 1_000L,
+            status = SendStatus.FAILED,
+            via = "action",
+            actionId = "approve_42",
+            actionPayload = "approve pr 42"
+        )
+        val (text, actionId) = ChatRepository.retryDispatchArgs(failedAction)
+        assertEquals("approve pr 42", text)
+        assertEquals("approve_42", actionId)
+
+        val failedPlain = ChatMessage(
+            id = "u2",
+            botId = "cola",
+            sender = MessageSender.USER,
+            text = "Status deploy?",
+            timestampMs = 2_000L,
+            status = SendStatus.FAILED,
+            via = "voice"
+        )
+        val (plainText, plainActionId) = ChatRepository.retryDispatchArgs(failedPlain)
+        assertEquals("Status deploy?", plainText)
+        assertNull(plainActionId)
     }
 }

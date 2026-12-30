@@ -69,6 +69,7 @@ data class ChatAction(
     val style: ActionStyle = ActionStyle.DEFAULT
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Immutable
 @Serializable
 data class ChatMessage(
@@ -85,7 +86,11 @@ data class ChatMessage(
     val attachmentName: String? = null,
     val actions: List<ChatAction> = emptyList(),
     val resolvedActionId: String? = null,
-    val needsAttention: Boolean = false
+    val needsAttention: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val actionId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val actionPayload: String? = null
 )
 
 @Immutable

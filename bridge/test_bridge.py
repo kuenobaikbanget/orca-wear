@@ -1387,12 +1387,22 @@ class ExtractWatchActionsTest(unittest.TestCase):
         self.assertEqual("middle", cleaned.strip())
         self.assertEqual(["one", "two"], [a["id"] for a in actions])
 
-    def test_duplicate_derived_ids_get_index_suffix(self):
-        text = "[action:Go|go]\n[action:Go Again|go]"
+    def test_duplicate_derived_ids_get_unique_suffix(self):
+        text = "[action:Go|go]\n[action:Go Again|go]\n[action:Go Third|go]"
         _, actions = bridge.extract_watch_actions(text)
-        self.assertEqual(2, len(actions))
-        self.assertNotEqual(actions[0]["id"], actions[1]["id"])
-        self.assertEqual("go", actions[0]["id"])
+        self.assertEqual(3, len(actions))
+        self.assertEqual(["go", "go-2", "go-3"], [a["id"] for a in actions])
+
+    def test_duplicate_explicit_ids_and_preexisting_suffix_never_collide(self):
+        items = [
+            {"id": "go-2", "label": "First", "payload": "one"},
+            {"id": "go", "label": "Second", "payload": "two"},
+            {"id": "go", "label": "Third", "payload": "three"},
+        ]
+        text = "```orca-actions\n%s\n```" % json.dumps(items)
+        _, actions = bridge.extract_watch_actions(text)
+        self.assertEqual(3, len(actions))
+        self.assertEqual(["go-2", "go", "go-3"], [a["id"] for a in actions])
 
     def test_no_markers_returns_text_unchanged(self):
         text = "biasa saja\n[action not a marker] dan ```json biasa```"
@@ -1437,19 +1447,40 @@ class PublishToNtfyHeadersTest(unittest.TestCase):
         self.assertNotIn("Tags", headers)
         self.assertNotIn("Priority", headers)
 
-    def test_actions_header_broadcast_format(self):
+    def test_actions_header_json_broadcast_format(self):
         actions = [
             {"id": "allow", "label": "Setuju", "payload": "allow", "style": "primary"},
             {"id": "deny", "label": "Tolak", "payload": "deny", "style": "danger"},
         ]
         bridge.publish_to_ntfy(self.config, "T", "m", actions=actions)
         header = self._last()["headers"].get("Actions")
+        self.assertIsNotNone(header)
+        header.encode("ascii")  # must be pure ASCII for HTTP/1.1 headers
+        parsed = json.loads(header)
         self.assertEqual(
-            "broadcast, Setuju, extras.action_id=allow, extras.payload=allow, "
-            "extras.style=primary, clear=true; "
-            "broadcast, Tolak, extras.action_id=deny, extras.payload=deny, "
-            "extras.style=danger, clear=true",
-            header,
+            [
+                {
+                    "action": "broadcast",
+                    "label": "Setuju",
+                    "extras": {
+                        "action_id": "allow",
+                        "payload": "allow",
+                        "style": "primary",
+                    },
+                    "clear": True,
+                },
+                {
+                    "action": "broadcast",
+                    "label": "Tolak",
+                    "extras": {
+                        "action_id": "deny",
+                        "payload": "deny",
+                        "style": "danger",
+                    },
+                    "clear": True,
+                },
+            ],
+            parsed,
         )
 
     def test_actions_header_capped_at_three(self):
@@ -1457,25 +1488,57 @@ class PublishToNtfyHeadersTest(unittest.TestCase):
             {"id": "a%d" % i, "label": "L%d" % i, "payload": "p"} for i in range(5)
         ]
         bridge.publish_to_ntfy(self.config, "T", "m", actions=actions)
-        header = self._last()["headers"].get("Actions")
-        self.assertEqual(3, header.count("broadcast,"))
-        self.assertIn("extras.action_id=a0", header)
-        self.assertIn("extras.action_id=a2", header)
-        self.assertNotIn("a3", header)
+        parsed = json.loads(self._last()["headers"].get("Actions"))
+        self.assertEqual(3, len(parsed))
+        self.assertEqual(["a0", "a1", "a2"], [a["extras"]["action_id"] for a in parsed])
 
-    def test_action_values_sanitized_against_header_injection(self):
+    def test_action_values_preserve_quotes_punctuation_and_prevent_header_injection(self):
         actions = [
-            {"id": "x,y=z\r\nEvil", "label": "A,B;C=D\r\n", "payload": "p,q;=r"}
+            {
+                "id": "x,y=z\r\nEvil",
+                "label": "Don't deploy \"prod\", now; ok=1\r\n",
+                "payload": "p,q;=r's\"t",
+            }
         ]
         bridge.publish_to_ntfy(self.config, "T", "m", actions=actions)
         header = self._last()["headers"].get("Actions")
         self.assertIsNotNone(header)
+        header.encode("ascii")
         self.assertNotIn("\r", header)
         self.assertNotIn("\n", header)
-        self.assertEqual(1, header.count("broadcast,"))
-        self.assertIn("broadcast, A-B-C-D,", header)
-        self.assertIn("extras.action_id=x-y-z Evil,", header)
-        self.assertIn("extras.payload=p-q--r,", header)
+        parsed = json.loads(header)
+        self.assertEqual(1, len(parsed))
+        self.assertEqual("Don't deploy \"prod\", now; ok=1", parsed[0]["label"])
+        self.assertEqual("x,y=z\r\nEvil", parsed[0]["extras"]["action_id"])
+        self.assertEqual("p,q;=r's\"t", parsed[0]["extras"]["payload"])
+
+    def test_action_values_preserve_unicode_and_emoji_as_ascii_json(self):
+        actions = [
+            {"id": "ok", "label": "✅ Setuju", "payload": "deploy 🚀", "style": "primary"},
+            {"id": "no", "label": "❌ Don't run", "payload": "batal — tunda", "style": "danger"},
+        ]
+        bridge.publish_to_ntfy(self.config, "T", "m", actions=actions)
+        header = self._last()["headers"].get("Actions")
+        self.assertIsNotNone(header)
+        header.encode("ascii")  # pure ASCII escapes, never latin-1 '?' replacement
+        self.assertNotIn("?", header)
+        parsed = json.loads(header)
+        self.assertEqual("✅ Setuju", parsed[0]["label"])
+        self.assertEqual("deploy 🚀", parsed[0]["extras"]["payload"])
+        self.assertEqual("❌ Don't run", parsed[1]["label"])
+        self.assertEqual("batal — tunda", parsed[1]["extras"]["payload"])
+
+    def test_format_actions_header_deduplicates_explicit_and_derived_ids(self):
+        actions = [
+            {"id": "run-2", "label": "First", "payload": "run"},
+            {"id": "run", "label": "Second", "payload": "run"},
+            {"label": "Third", "payload": "run"},
+        ]
+        parsed = json.loads(bridge.format_actions_header(actions))
+        self.assertEqual(
+            ["run-2", "run", "run-3"],
+            [entry["extras"]["action_id"] for entry in parsed],
+        )
 
     def test_tags_header(self):
         bridge.publish_to_ntfy(self.config, "T", "m", tags=["needs-attention", "urgent"])
@@ -1555,10 +1618,11 @@ class ProcessWebhookActionsTest(unittest.TestCase):
                 self.assertNotIn("Actions", message["headers"])
                 self.assertNotIn("Tags", message["headers"])
             else:
-                actions_header = message["headers"].get("Actions")
-                self.assertIn("broadcast, Setuju", actions_header)
-                self.assertIn("extras.action_id=allow", actions_header)
-                self.assertIn("extras.action_id=deny", actions_header)
+                parsed_actions = json.loads(message["headers"].get("Actions"))
+                self.assertEqual(2, len(parsed_actions))
+                self.assertEqual("Setuju", parsed_actions[0]["label"])
+                self.assertEqual("allow", parsed_actions[0]["extras"]["action_id"])
+                self.assertEqual("deny", parsed_actions[1]["extras"]["action_id"])
                 self.assertEqual("needs-attention", message["headers"].get("Tags"))
 
     def test_single_chunk_reply_carries_actions(self):
@@ -1569,11 +1633,12 @@ class ProcessWebhookActionsTest(unittest.TestCase):
         received = MockNtfyHandler.received
         self.assertEqual(1, len(received))
         self.assertEqual("Deploy OK?", received[0]["body"])
-        actions_header = received[0]["headers"].get("Actions")
-        self.assertEqual(2, actions_header.count("broadcast,"))
-        self.assertIn("extras.action_id=allow", actions_header)
-        self.assertIn("extras.style=primary", actions_header)
-        self.assertIn("extras.style=danger", actions_header)
+        parsed_actions = json.loads(received[0]["headers"].get("Actions"))
+        self.assertEqual(2, len(parsed_actions))
+        self.assertEqual("broadcast", parsed_actions[0]["action"])
+        self.assertEqual("allow", parsed_actions[0]["extras"]["action_id"])
+        self.assertEqual("primary", parsed_actions[0]["extras"]["style"])
+        self.assertEqual("danger", parsed_actions[1]["extras"]["style"])
         self.assertEqual("needs-attention", received[0]["headers"].get("Tags"))
 
     def test_reply_without_actions_has_no_action_headers(self):

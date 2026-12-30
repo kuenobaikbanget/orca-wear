@@ -84,11 +84,13 @@ Two more global-only keys (not per-bot):
 
 A bot reply can end with tappable action buttons. The bridge strips the markers
 **before** chunking (raw JSON/marker lines never reach the watch screen) and
-publishes them as an ntfy `Actions` header of `broadcast` actions — plus
-`Tags: needs-attention` — on the **last** chunk only, so the buttons always land at
-the end of a multi-bubble reply. ntfy allows at most 3 actions per message, so
-extras are capped at 3. Header values are sanitized (CR/LF stripped, `,` `;` `=`
-neutralized) so markers can never break or inject ntfy headers.
+publishes them as an ntfy `Actions` header using ntfy's pure-ASCII JSON array
+format (`json.dumps(..., ensure_ascii=True)`) of `broadcast` actions — plus
+`Tags: needs-attention` — on the **last** chunk only, so the buttons always land
+at the end of a multi-bubble reply. ntfy allows at most 3 actions per message, so
+extras are capped at 3. Encoding as ASCII JSON keeps the HTTP header `latin-1`
+safe, prevents CR/LF header injection, and preserves quotes, `,;=`, and
+Unicode/emoji labels and payloads losslessly.
 
 Two equivalent marker formats a bot can emit in its reply:
 
@@ -110,10 +112,9 @@ style to `default`, id is auto-derived from the slugified payload/label):
 - `style` must be `default`, `primary` or `danger`; anything else falls back to `default`.
 - Malformed JSON inside an `orca-actions` block fails safe: the block is dropped
   and no actions are published.
-- Each action is published as
-  `broadcast, <label>, extras.action_id=<id>, extras.payload=<payload>, extras.style=<style>, clear=true`;
-  multiple actions are joined with `"; "` in a single `Actions` header (commas
-  separate parameters within one action, so they cannot separate actions).
+- Each action is serialized inside the `Actions` JSON array as
+  `{"action": "broadcast", "label": "<label>", "extras": {"action_id": "<id>", "payload": "<payload>", "style": "<style>"}, "clear": true}`
+  with `ensure_ascii=True` so quotes, punctuation, and emoji round-trip cleanly.
 
 When the watch user taps a button, the app posts back to `/webhook` with
 `"actionId": "<id>"` (or `"action_id"`); the bridge forwards it to `command` bots
@@ -288,6 +289,7 @@ with the continuation notice), the `command` runner end-to-end against a mock
 ntfy server (including multi-chunk ordered publishing and `chunk_delay_sec`),
 `orca_agent` JSON reply extraction (plus a full run against a fake `orca`
 binary), watch action card extraction (`extract_watch_actions`), ntfy
-`Actions`/`Tags`/`Priority` headers (sanitization, 3-action cap, backward
+`Actions`/`Tags`/`Priority` headers (ASCII JSON array format, quotes/punctuation,
+Unicode/emoji preservation, duplicate ID deduplication, 3-action cap, backward
 compatibility), last-chunk-only action attachment in `process_webhook`, and
 `actionId` → `ORCA_ACTION_ID` forwarding.

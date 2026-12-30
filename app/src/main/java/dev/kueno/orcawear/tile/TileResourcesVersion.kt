@@ -105,6 +105,10 @@ object TileLiveStatus {
     fun totalUnread(states: List<TileBotState>): Int =
         states.sumOf { it.unreadCount.coerceAtLeast(0) }
 
+    /** Whether at least one shown bot currently needs attention. */
+    fun hasAttention(states: List<TileBotState>): Boolean =
+        states.any { it.needsAttention }
+
     /**
      * Badge label shown on the right of a bot row: "" when no badge,
      * "9+" past 9 unread, the count itself below, "!" for an attention-only bot.
@@ -126,16 +130,28 @@ object TileLiveStatus {
         else -> ZINC_BORDER_ARGB
     }
 
-    /** Header text: "ORCA" when all clear, "ORCA • N BARU" when unread exists. */
-    fun tileHeaderText(totalUnread: Int): String {
-        if (totalUnread <= 0) return "ORCA"
-        val n = if (totalUnread > 99) "99+" else totalUnread.toString()
-        return "ORCA • $n BARU"
+    /**
+     * Header text: "ORCA • N BARU" when unread exists, "ORCA • !" when zero
+     * unread but at least one bot needs attention, or "ORCA" when all clear.
+     */
+    fun tileHeaderText(totalUnread: Int, hasAttention: Boolean = false): String = when {
+        totalUnread > 0 -> {
+            val n = if (totalUnread > 99) "99+" else totalUnread.toString()
+            "ORCA • $n BARU"
+        }
+        hasAttention -> "ORCA • !"
+        else -> "ORCA"
     }
 
-    /** Header color: cyan when there are new messages, muted zinc when all clear. */
-    fun tileHeaderColorArgb(totalUnread: Int): Int =
-        if (totalUnread > 0) CYAN_ARGB else HEADER_IDLE_ARGB
+    /**
+     * Header color: cyan when there are new messages, amber when attention-only
+     * (zero unread, at least one bot needing attention), muted zinc when idle.
+     */
+    fun tileHeaderColorArgb(totalUnread: Int, hasAttention: Boolean = false): Int = when {
+        totalUnread > 0 -> CYAN_ARGB
+        hasAttention -> AMBER_ARGB
+        else -> HEADER_IDLE_ARGB
+    }
 
     /**
      * Smart tap behavior: a bot with unread or attention opens the thread to read

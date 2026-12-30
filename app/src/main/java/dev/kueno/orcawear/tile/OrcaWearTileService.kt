@@ -5,6 +5,7 @@ import androidx.wear.protolayout.ColorBuilders.argb
 import androidx.wear.protolayout.DimensionBuilders.dp
 import androidx.wear.protolayout.DimensionBuilders.expand
 import androidx.wear.protolayout.DimensionBuilders.sp
+import androidx.wear.protolayout.DimensionBuilders.weight
 import androidx.wear.protolayout.DimensionBuilders.wrap
 import androidx.wear.protolayout.LayoutElementBuilders
 import androidx.wear.protolayout.ModifiersBuilders
@@ -16,6 +17,7 @@ import androidx.wear.tiles.TileService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import dev.kueno.orcawear.MainActivity
+import dev.kueno.orcawear.OrcaWearApplication
 import dev.kueno.orcawear.data.ChatStore
 import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.model.BotConfig
@@ -96,7 +98,8 @@ class OrcaWearTileService : TileService() {
      */
     private fun loadTileBotStates(): List<TileBotState> {
         val context = applicationContext
-        val store = ChatStore(File(context.filesDir, ChatStore.STORE_FILENAME))
+        val store = (context as? OrcaWearApplication)?.chatRepository?.store
+            ?: ChatStore(File(context.filesDir, ChatStore.STORE_FILENAME))
         val unreadCounts = store.getUnreadCounts()
         val attentionBotIds = store.getPendingAttentionBotIds()
         return loadTileBots().map { bot ->
@@ -131,18 +134,19 @@ class OrcaWearTileService : TileService() {
 
     private fun buildTileLayout(botStates: List<TileBotState>): LayoutElementBuilders.LayoutElement {
         val totalUnread = TileLiveStatus.totalUnread(botStates)
+        val hasAttention = TileLiveStatus.hasAttention(botStates)
         val columnBuilder = LayoutElementBuilders.Column.Builder()
             .setWidth(expand())
             .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
 
         columnBuilder.addContent(
             LayoutElementBuilders.Text.Builder()
-                .setText(TileLiveStatus.tileHeaderText(totalUnread))
+                .setText(TileLiveStatus.tileHeaderText(totalUnread, hasAttention))
                 .setFontStyle(
                     LayoutElementBuilders.FontStyle.Builder()
                         .setSize(sp(10f))
                         .setWeight(LayoutElementBuilders.FONT_WEIGHT_BOLD)
-                        .setColor(argb(TileLiveStatus.tileHeaderColorArgb(totalUnread)))
+                        .setColor(argb(TileLiveStatus.tileHeaderColorArgb(totalUnread, hasAttention)))
                         .build()
                 )
                 .build()
@@ -254,54 +258,65 @@ class OrcaWearTileService : TileService() {
                     .setWidth(dp(8f))
                     .build()
             )
-            .addContent(nameText)
-
-        // The host label gives way to the unread/attention badge to keep pills uncluttered.
-        if (bot.host.isNotBlank() && badgeLabel.isEmpty()) {
-            rowBuilder.addContent(
-                LayoutElementBuilders.Spacer.Builder()
-                    .setWidth(dp(6f))
-                    .build()
-            )
-            rowBuilder.addContent(
-                LayoutElementBuilders.Text.Builder()
-                    .setText("•")
-                    .setFontStyle(
-                        LayoutElementBuilders.FontStyle.Builder()
-                            .setSize(sp(10f))
-                            .setColor(argb(0xFF52525B.toInt()))
-                            .build()
-                    )
-                    .build()
-            )
-            rowBuilder.addContent(
-                LayoutElementBuilders.Spacer.Builder()
-                    .setWidth(dp(5f))
-                    .build()
-            )
-            rowBuilder.addContent(
-                LayoutElementBuilders.Text.Builder()
-                    .setText(bot.host)
-                    .setMaxLines(1)
-                    .setOverflow(LayoutElementBuilders.TEXT_OVERFLOW_ELLIPSIZE)
-                    .setFontStyle(
-                        LayoutElementBuilders.FontStyle.Builder()
-                            .setSize(sp(10f))
-                            .setColor(argb(0xFFA1A1AA.toInt()))
-                            .build()
-                    )
-                    .build()
-            )
-        }
 
         if (badgeLabel.isNotEmpty()) {
+            // Wrap nameText in a weight(1f) Box so ProtoLayout measures the badge
+            // at its full natural width first and ellipsizes longer bot names cleanly.
             val badgeColor = TileLiveStatus.badgeColorArgb(state.unreadCount, state.needsAttention)
-            rowBuilder.addContent(
-                LayoutElementBuilders.Spacer.Builder()
-                    .setWidth(expand())
-                    .build()
-            )
-            rowBuilder.addContent(buildBadge(badgeLabel, badgeColor))
+            rowBuilder
+                .addContent(
+                    LayoutElementBuilders.Box.Builder()
+                        .setWidth(weight(1f))
+                        .setHeight(wrap())
+                        .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_START)
+                        .addContent(nameText)
+                        .build()
+                )
+                .addContent(
+                    LayoutElementBuilders.Spacer.Builder()
+                        .setWidth(dp(6f))
+                        .build()
+                )
+                .addContent(buildBadge(badgeLabel, badgeColor))
+        } else {
+            rowBuilder.addContent(nameText)
+            // The host label gives way to the unread/attention badge to keep pills uncluttered.
+            if (bot.host.isNotBlank()) {
+                rowBuilder.addContent(
+                    LayoutElementBuilders.Spacer.Builder()
+                        .setWidth(dp(6f))
+                        .build()
+                )
+                rowBuilder.addContent(
+                    LayoutElementBuilders.Text.Builder()
+                        .setText("•")
+                        .setFontStyle(
+                            LayoutElementBuilders.FontStyle.Builder()
+                                .setSize(sp(10f))
+                                .setColor(argb(0xFF52525B.toInt()))
+                                .build()
+                        )
+                        .build()
+                )
+                rowBuilder.addContent(
+                    LayoutElementBuilders.Spacer.Builder()
+                        .setWidth(dp(5f))
+                        .build()
+                )
+                rowBuilder.addContent(
+                    LayoutElementBuilders.Text.Builder()
+                        .setText(bot.host)
+                        .setMaxLines(1)
+                        .setOverflow(LayoutElementBuilders.TEXT_OVERFLOW_ELLIPSIZE)
+                        .setFontStyle(
+                            LayoutElementBuilders.FontStyle.Builder()
+                                .setSize(sp(10f))
+                                .setColor(argb(0xFFA1A1AA.toInt()))
+                                .build()
+                        )
+                        .build()
+                )
+            }
         }
 
         return LayoutElementBuilders.Box.Builder()
