@@ -16,19 +16,21 @@ import androidx.wear.tiles.TileService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import dev.kueno.orcawear.MainActivity
+import dev.kueno.orcawear.data.ChatStore
 import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.ui.AvatarRepository
+import java.io.File
 
 class OrcaWearTileService : TileService() {
 
     override fun onTileRequest(
         requestParams: RequestBuilders.TileRequest
     ): ListenableFuture<TileBuilders.Tile> {
-        val bots = loadTileBots()
-        val resourcesVersion = computeResourcesVersion(bots)
+        val botStates = loadTileBotStates()
+        val resourcesVersion = computeResourcesVersion(botStates.map { it.bot })
 
-        val rootLayout = buildTileLayout(bots)
+        val rootLayout = buildTileLayout(botStates)
         val timeline = TimelineBuilders.Timeline.Builder()
             .addTimelineEntry(
                 TimelineBuilders.TimelineEntry.Builder()
@@ -89,6 +91,25 @@ class OrcaWearTileService : TileService() {
     }
 
     /**
+     * Live per-bot state for the Tile: persisted unread counts from ChatStore plus
+     * attention flags. Stage 2 plugs `store.getPendingAttentionBotIds()` into
+     * [TileBotState.needsAttention] here.
+     */
+    private fun loadTileBotStates(): List<TileBotState> {
+        val context = applicationContext
+        val store = ChatStore(File(context.filesDir, ChatStore.STORE_FILENAME))
+        val unreadCounts = store.getUnreadCounts()
+        val attentionBotIds: Set<String> = emptySet()
+        return loadTileBots().map { bot ->
+            TileBotState(
+                bot = bot,
+                unreadCount = (unreadCounts[bot.id] ?: 0).coerceAtLeast(0),
+                needsAttention = bot.id in attentionBotIds
+            )
+        }
+    }
+
+    /**
      * Dynamic resourcesVersion: fingerprints the shown bot ids + each bot's runtime
      * avatar file (exists/lastModified/length) + bundled drawable presence, so Wear
      * OS re-fetches Tile resources whenever a new avatar PNG is pushed.
@@ -109,19 +130,20 @@ class OrcaWearTileService : TileService() {
         )
     }
 
-    private fun buildTileLayout(bots: List<BotConfig>): LayoutElementBuilders.LayoutElement {
+    private fun buildTileLayout(botStates: List<TileBotState>): LayoutElementBuilders.LayoutElement {
+        val totalUnread = TileLiveStatus.totalUnread(botStates)
         val columnBuilder = LayoutElementBuilders.Column.Builder()
             .setWidth(expand())
             .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
 
         columnBuilder.addContent(
             LayoutElementBuilders.Text.Builder()
-                .setText("ORCA")
+                .setText(TileLiveStatus.tileHeaderText(totalUnread))
                 .setFontStyle(
                     LayoutElementBuilders.FontStyle.Builder()
                         .setSize(sp(10f))
                         .setWeight(LayoutElementBuilders.FONT_WEIGHT_BOLD)
-                        .setColor(argb(0xFF71717A.toInt()))
+                        .setColor(argb(TileLiveStatus.tileHeaderColorArgb(totalUnread)))
                         .build()
                 )
                 .build()
@@ -133,10 +155,10 @@ class OrcaWearTileService : TileService() {
                 .build()
         )
 
-        bots.forEachIndexed { index, bot ->
+        botStates.forEachIndexed { index, state ->
             val pillWidth = if (index == 1) dp(156f) else dp(140f)
-            columnBuilder.addContent(buildBotPill(bot, pillWidth))
-            if (index < bots.lastIndex) {
+            columnBuilder.addContent(buildBotPill(state, pillWidth))
+            if (index < botStates.lastIndex) {
                 columnBuilder.addContent(
                     LayoutElementBuilders.Spacer.Builder()
                         .setHeight(dp(6f))
@@ -169,9 +191,17 @@ class OrcaWearTileService : TileService() {
     }
 
     private fun buildBotPill(
-        bot: BotConfig,
+        state: TileBotState,
         width: androidx.wear.protolayout.DimensionBuilders.DpProp
     ): LayoutElementBuilders.LayoutElement {
+        val bot = state.bot
+        val badgeLabel = TileLiveStatus.badgeLabel(state.unreadCount, state.needsAttention)
+        // With unread/attention the tap opens the thread to read first; only an
+        // all-clear bot keeps the instant-voice workflow.
+        val startVoice = TileLiveStatus.shouldStartVoiceOnTileTap(
+            state.unreadCount,
+            state.needsAttention
+        )
         val launchAction = ActionBuilders.LaunchAction.Builder()
             .setAndroidActivity(
                 ActionBuilders.AndroidActivity.Builder()
@@ -186,7 +216,7 @@ class OrcaWearTileService : TileService() {
                     .addKeyToExtraMapping(
                         MainActivity.EXTRA_START_VOICE,
                         ActionBuilders.AndroidBooleanExtra.Builder()
-                            .setValue(true)
+                            .setValue(startVoice)
                             .build()
                     )
                     .build()
@@ -227,7 +257,8 @@ class OrcaWearTileService : TileService() {
             )
             .addContent(nameText)
 
-        if (bot.host.isNotBlank()) {
+        // The host label gives way to the unread/attention badge to keep pills uncluttered.
+        if (bot.host.isNotBlank() && badgeLabel.isEmpty()) {
             rowBuilder.addContent(
                 LayoutElementBuilders.Spacer.Builder()
                     .setWidth(dp(6f))
@@ -264,6 +295,16 @@ class OrcaWearTileService : TileService() {
             )
         }
 
+        if (badgeLabel.isNotEmpty()) {
+            val badgeColor = TileLiveStatus.badgeColorArgb(state.unreadCount, state.needsAttention)
+            rowBuilder.addContent(
+                LayoutElementBuilders.Spacer.Builder()
+                    .setWidth(expand())
+                    .build()
+            )
+            rowBuilder.addContent(buildBadge(badgeLabel, badgeColor))
+        }
+
         return LayoutElementBuilders.Box.Builder()
             .setWidth(width)
             .setHeight(dp(38f))
@@ -283,7 +324,14 @@ class OrcaWearTileService : TileService() {
                     .setBorder(
                         ModifiersBuilders.Border.Builder()
                             .setWidth(dp(1f))
-                            .setColor(argb(0xFF27272A.toInt()))
+                            .setColor(
+                                argb(
+                                    TileLiveStatus.borderColorArgb(
+                                        state.unreadCount,
+                                        state.needsAttention
+                                    )
+                                )
+                            )
                             .build()
                     )
                     .setPadding(
@@ -300,12 +348,63 @@ class OrcaWearTileService : TileService() {
                     )
                     .setSemantics(
                         ModifiersBuilders.Semantics.Builder()
-                            .setContentDescription("Bicara ke ${bot.name}")
+                            .setContentDescription(tilePillDescription(state))
                             .build()
                     )
                     .build()
             )
             .addContent(rowBuilder.build())
             .build()
+    }
+
+    /** Compact unread/attention badge pinned to the right side of the bot row. */
+    private fun buildBadge(
+        label: String,
+        colorArgb: Int
+    ): LayoutElementBuilders.LayoutElement {
+        return LayoutElementBuilders.Box.Builder()
+            .setWidth(wrap())
+            .setHeight(dp(18f))
+            .setVerticalAlignment(LayoutElementBuilders.VERTICAL_ALIGN_CENTER)
+            .setModifiers(
+                ModifiersBuilders.Modifiers.Builder()
+                    .setBackground(
+                        ModifiersBuilders.Background.Builder()
+                            .setColor(argb(TileLiveStatus.withAlpha(colorArgb, 0.16f)))
+                            .setCorner(
+                                ModifiersBuilders.Corner.Builder()
+                                    .setRadius(dp(9f))
+                                    .build()
+                            )
+                            .build()
+                    )
+                    .setPadding(
+                        ModifiersBuilders.Padding.Builder()
+                            .setStart(dp(5f))
+                            .setEnd(dp(5f))
+                            .build()
+                    )
+                    .build()
+            )
+            .addContent(
+                LayoutElementBuilders.Text.Builder()
+                    .setText(label)
+                    .setFontStyle(
+                        LayoutElementBuilders.FontStyle.Builder()
+                            .setSize(sp(10f))
+                            .setWeight(LayoutElementBuilders.FONT_WEIGHT_BOLD)
+                            .setColor(argb(colorArgb))
+                            .build()
+                    )
+                    .build()
+            )
+            .build()
+    }
+
+    private fun tilePillDescription(state: TileBotState): String = when {
+        state.unreadCount > 0 ->
+            "Buka percakapan ${state.bot.name}, ${state.unreadCount} pesan belum dibaca"
+        state.needsAttention -> "Buka percakapan ${state.bot.name}, bot menunggu perhatian"
+        else -> "Bicara ke ${state.bot.name}"
     }
 }
