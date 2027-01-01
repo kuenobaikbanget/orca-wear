@@ -207,6 +207,7 @@ fun BotSwitcherSheet(
             item(key = "voice_auto_send") {
                 ToggleChip(
                     checked = voiceAutoSend,
+                    enabled = !isBackgroundPreview,
                     onCheckedChange = { onToggleVoiceAutoSend() },
                     label = {
                         Text(

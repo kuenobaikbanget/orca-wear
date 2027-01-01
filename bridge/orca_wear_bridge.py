@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -708,11 +709,12 @@ def run_bot(config, bot_id, bot_cfg, payload):
 # ---------------------------------------------------------------------------
 
 def _header_safe(value):
+    sanitized = re.sub(r"[\r\n]+", " ", str(value))
     try:
-        value.encode("latin-1")
-        return value
+        sanitized.encode("latin-1")
+        return sanitized
     except UnicodeEncodeError:
-        return value.encode("latin-1", "replace").decode("latin-1")
+        return sanitized.encode("latin-1", "replace").decode("latin-1")
 
 
 def format_actions_header(actions):
@@ -914,8 +916,8 @@ MAX_STATUS_AGENTS = 12
 MAX_STATUS_AUTOMATIONS = 12
 MAX_STATUS_GATES = 10
 SUMMARY_MAX_CHARS = 80
-# working/waiting/error sort before every other state, in this relative order.
-_AGENT_STATE_RANK = {"working": 0, "waiting": 1, "error": 2}
+# working/waiting/blocked/error sort before every other state, in this order.
+_AGENT_STATE_RANK = {"working": 0, "waiting": 1, "blocked": 1, "error": 2}
 _GATE_RESOLVED_STATES = frozenset(
     {"resolved", "approved", "rejected", "done", "closed", "completed", "cancelled"}
 )
@@ -1091,18 +1093,27 @@ def collect_orca_status(config):
     """Read-only snapshot of live Orca agents, automations and pending gates.
 
     Every CLI call gets a short timeout and degrades gracefully to an empty
-    list when the `orca` binary is missing or a call fails.
+    list when the `orca` binary is missing or a call fails. Calls run in
+    parallel so worst-case latency stays near STATUS_CLI_TIMEOUT_SEC (fitting
+    inside the watch's 20s HTTP read timeout) instead of 3x sequential.
     """
     orca_bin = str(config.get("orca_bin") or "orca")
     environment = config.get("environment")
     env_args = ["--environment", str(environment)] if environment else []
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        agents_future = executor.submit(_collect_agents, orca_bin, env_args)
+        automations_future = executor.submit(_collect_automations, orca_bin, env_args)
+        gates_future = executor.submit(_collect_pending_gates, orca_bin, env_args)
+        agents = agents_future.result()
+        automations = automations_future.result()
+        pending_gates = gates_future.result()
     return {
         "ok": True,
         "host": str(config.get("host_label") or config.get("host") or "Orca Host"),
         "updatedAtMs": int(time.time() * 1000),
-        "agents": _collect_agents(orca_bin, env_args),
-        "automations": _collect_automations(orca_bin, env_args),
-        "pendingGates": _collect_pending_gates(orca_bin, env_args),
+        "agents": agents,
+        "automations": automations,
+        "pendingGates": pending_gates,
     }
 
 
@@ -1162,7 +1173,7 @@ def build_client_config(config):
     if not isinstance(client_cfg, dict):
         client_cfg = {}
     ntfy_token = client_cfg.get("ntfy_token")
-    if ntfy_token is None:
+    if not ntfy_token:
         ntfy_token = config.get("client_ntfy_token")
     bots_out = []
     explicit_bots = client_cfg.get("bots")
@@ -1188,6 +1199,32 @@ def build_client_config(config):
         "ntfyToken": str(ntfy_token or ""),
         "bots": bots_out,
     }
+
+
+def filter_client_config_for_auth(config, payload, auth_header):
+    """Scope explicit `client_config.bots` webhookTokens to the caller's token.
+
+    A caller holding the global `webhook_token` receives the full payload.
+    A caller holding only a per-bot token never receives sibling bots' tokens
+    (any non-matching `webhookToken` is blanked to ""). Auto-derived configs
+    already have empty `webhookToken` values.
+    """
+    provided = extract_bearer_token(auth_header)
+    global_token = str(config.get("webhook_token") or "")
+    if token_matches(provided, global_token):
+        return payload
+    scoped_bots = []
+    for bot in payload.get("bots") or []:
+        if not isinstance(bot, dict):
+            continue
+        bot_token = str(bot.get("webhookToken") or "")
+        if bot_token and not token_matches(provided, bot_token):
+            bot = dict(bot)
+            bot["webhookToken"] = ""
+        scoped_bots.append(bot)
+    scoped = dict(payload)
+    scoped["bots"] = scoped_bots
+    return scoped
 
 
 # ---------------------------------------------------------------------------
@@ -1266,7 +1303,9 @@ def run_gate_resolve_worker(config, gate_id, decision, bot_cfg, slots):
     """Worker: resolve a pending decision gate and confirm on ntfy."""
     try:
         orca_bin, env_args = _resolve_orca_invocation(config, bot_cfg)
-        title = str((bot_cfg or {}).get("display_name") or "Orca")
+        title = str(
+            (bot_cfg or {}).get("display_name") or config.get("host_label") or "Orca"
+        )
         try:
             _run_orca(
                 [
@@ -1359,7 +1398,7 @@ class OrcaWatcher:
         elif state == "error":
             message = "Agent %s error." % name
             tags = ["needs-attention"]
-        else:  # waiting
+        else:  # waiting / blocked
             message = "Agent %s menunggu persetujuan." % name
             tags = ["needs-attention"]
         if summary:
@@ -1383,12 +1422,11 @@ class OrcaWatcher:
         run_id = gate.get("runId") or ""
         if run_id:
             message += " (run %s)" % run_id
-        return {
-            "kind": "gate",
-            "id": gate_id,
-            "title": self.title,
-            "message": message,
-            "actions": [
+        if len(message) > 300:
+            message = message[:299].rstrip() + "…"
+        actions = None
+        if parse_gate_action("gate:%s:approve" % gate_id) is not None:
+            actions = [
                 {
                     "id": "approve",
                     "label": "Setuju",
@@ -1401,7 +1439,13 @@ class OrcaWatcher:
                     "payload": "gate:%s:reject" % gate_id,
                     "style": "danger",
                 },
-            ],
+            ]
+        return {
+            "kind": "gate",
+            "id": gate_id,
+            "title": self.title,
+            "message": message,
+            "actions": actions,
             "tags": ["needs-attention", "approval"],
         }
 
@@ -1430,7 +1474,7 @@ class OrcaWatcher:
                     previous = self._agent_states.get(agent_id)
                     state = str(agent.get("state") or "").lower()
                     self._agent_states[agent_id] = state
-                    if previous == "working" and state in ("done", "error", "waiting"):
+                    if previous == "working" and state in ("done", "error", "waiting", "blocked"):
                         alerts.append(self._agent_alert(agent, state))
                 for gate in gates:
                     gate_id = gate.get("id") or ""
@@ -1452,25 +1496,28 @@ class OrcaWatcher:
 
     def start(self):
         """Start the daemon polling thread; the first poll seeds the baseline."""
-        if self._thread is not None:
+        with self._lock:
+            if self._thread is not None:
+                return self._thread
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+
+            def _loop():
+                while not stop_event.is_set():
+                    try:
+                        self.poll_once()
+                    except Exception as exc:
+                        sys.stderr.write("bridge: watcher poll failed: %r\n" % exc)
+                    stop_event.wait(self.interval_sec)
+
+            self._thread = threading.Thread(target=_loop, name="orca-watcher", daemon=True)
+            self._thread.start()
             return self._thread
-        self._stop_event = threading.Event()
-
-        def _loop():
-            while not self._stop_event.is_set():
-                try:
-                    self.poll_once()
-                except Exception as exc:
-                    sys.stderr.write("bridge: watcher poll failed: %r\n" % exc)
-                self._stop_event.wait(self.interval_sec)
-
-        self._thread = threading.Thread(target=_loop, name="orca-watcher", daemon=True)
-        self._thread.start()
-        return self._thread
 
     def stop(self):
-        if self._stop_event is not None:
-            self._stop_event.set()
+        with self._lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
 
 
 # ---------------------------------------------------------------------------
@@ -1522,11 +1569,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
     # handler logs the timeout and closes the connection.
     timeout = 30
 
-    def _send_json(self, status, obj):
+    def _send_json(self, status, obj, close_connection=False):
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if close_connection:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
@@ -1539,8 +1589,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        if length <= 0 or length > MAX_BODY_BYTES:
+        if length <= 0:
             return None, (400, {"ok": False, "error": "invalid content length"})
+        if length > MAX_BODY_BYTES:
+            return None, (413, {"ok": False, "error": "payload too large"})
         raw = self.rfile.read(length)
         try:
             payload = json.loads(raw.decode("utf-8"))
@@ -1553,7 +1605,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _query_bot_id(self):
         params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         values = params.get("bot")
-        return values[0] if values else None
+        if not values:
+            return None
+        return values[0].strip() or None
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -1572,7 +1626,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if not authorize_host_endpoint(config, auth, self._query_bot_id()):
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return
-            self._send_json(200, {"ok": True, "config": build_client_config(config)})
+            client_cfg = filter_client_config_for_auth(
+                config, build_client_config(config), auth
+            )
+            self._send_json(200, {"ok": True, "config": client_cfg})
             return
         self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -1590,7 +1647,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _handle_webhook(self):
         payload, error = self._read_json_body()
         if error is not None:
-            self._send_json(error[0], error[1])
+            self._send_json(error[0], error[1], close_connection=(error[0] == 413))
             return
 
         bot_id = str(payload.get("bot") or "").strip()
@@ -1659,10 +1716,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _handle_notify(self):
         payload, error = self._read_json_body()
         if error is not None:
-            self._send_json(error[0], error[1])
+            self._send_json(error[0], error[1], close_connection=(error[0] == 413))
             return
         config = self.server.bridge_config
-        bot_id = str(payload.get("bot") or "").strip()
+        raw_bot = payload.get("bot")
+        if raw_bot is not None and not isinstance(raw_bot, str):
+            self._send_json(400, {"ok": False, "error": "invalid field: bot"})
+            return
+        bot_id = (raw_bot or "").strip()
         if not authorize_host_endpoint(
             config, self.headers.get("Authorization"), bot_id or None
         ):
@@ -1681,10 +1742,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _handle_automations_run(self):
         payload, error = self._read_json_body()
         if error is not None:
-            self._send_json(error[0], error[1])
+            self._send_json(error[0], error[1], close_connection=(error[0] == 413))
             return
         config = self.server.bridge_config
-        bot_id = str(payload.get("bot") or "").strip()
+        raw_bot = payload.get("bot")
+        if raw_bot is not None and not isinstance(raw_bot, str):
+            self._send_json(400, {"ok": False, "error": "invalid field: bot"})
+            return
+        bot_id = (raw_bot or "").strip()
         if not authorize_host_endpoint(
             config, self.headers.get("Authorization"), bot_id or None
         ):

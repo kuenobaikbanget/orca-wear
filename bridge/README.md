@@ -48,7 +48,7 @@ a configured bot, that bot's token rule applies instead):
 - `POST /automations/run` → 1-tap Orca automation trigger (see below)
 - `GET /client-config` → safe OTA watch config sync (see below)
 
-All four return `401 {"ok": false}` on missing/wrong tokens.
+All four return `401 {"ok": false, "error": "unauthorized"}` on missing/wrong tokens.
 
 ## Host endpoints
 
@@ -98,7 +98,7 @@ lists when `orca` is missing or fails) and returns:
 }
 ```
 
-- `orca agent list --json` → up to 12 agents, sorted working/waiting/error first,
+- `orca agent list --json` → up to 12 agents, sorted working/waiting/blocked/error first,
   then newest `updatedAt`; `summary` trimmed to 80 chars
 - `orca automations list --json` → up to 12 automations (`result.automations` or `result.items`)
 - `orca orchestration gate-list --json` → up to 10 **pending** gates (resolved ones filtered out)
@@ -138,12 +138,15 @@ Returns `200 {"ok": true, "config": {...}}` with a watch-ready `AppConfig` paylo
 ```
 
 **Security invariant: the bridge's write-only `ntfy_token` is never exposed.**
-`ntfyToken` is populated only from `client_config.ntfy_token` or top-level
-`client_ntfy_token`; otherwise it is `""` so the watch keeps its own read-only
-subscribe token. Bots are derived from `config.bots` (only `display_name`, `host`,
-`accent_hex`, `public_webhook_url`, the webhook token and `quick_replies` →
-`quickReplies` are mapped — server-only fields like `argv`/`command`/`orca_bin`
-never leave the host), or from an explicit `client_config.bots` list of bot objects.
+`ntfyToken` is populated only from `client_config.ntfy_token` (when non-empty) or
+top-level `client_ntfy_token`; otherwise it is `""` so the watch keeps its own
+read-only subscribe token. When derived from `config.bots`, only `display_name`,
+`host`, `accent_hex`, `public_webhook_url`, and `quick_replies` → `quickReplies`
+are mapped — `webhookToken` is always `""` and server-only fields like
+`argv`/`command`/`orca_bin` never leave the host. Explicit `client_config.bots`
+entries may include `webhookToken` values; over HTTP, callers authenticated only
+with a per-bot token never receive sibling bots' tokens (only the global
+`webhook_token` receives the full list).
 `ntfyBaseUrl`/`ntfyTopic` come from `client_config.*` first, then top-level.
 
 ### Optional built-in watcher + gate resolve
@@ -156,15 +159,15 @@ Disabled by default — existing deployments get zero background polling. When
 enabled, a daemon thread polls `collect_orca_status()` every `interval_sec`:
 
 - the **first** poll only seeds the baseline (no notifications — zero startup spam)
-- agents transitioning `working` → `done` / `error` / `waiting` publish a concise
-  alert (`tags: needs-attention` for waiting/error)
+- agents transitioning `working` → `done` / `error` / `waiting` / `blocked` publish a concise
+  alert (`tags: needs-attention` for waiting/blocked/error)
 - newly appearing pending gates publish an alert with action buttons
   `Setuju` (`gate:<id>:approve`, primary) and `Tolak` (`gate:<id>:reject`, danger)
   plus `tags: needs-attention, approval`
 
 With `allow_gate_resolve` (in `watcher` or top-level) enabled, a `/webhook` post with
 `via: "action"` and `text` matching `^gate:([A-Za-z0-9._-]+):(approve|reject)$`
-runs `orca orchestration gate-resolve <id> --decision <approve|reject> --json`
+runs `orca orchestration gate-resolve --id <id> --resolution <approve|reject> --json`
 (argv list only, no shell) and publishes a confirmation to ntfy.
 
 ## Reply formatting & chunking

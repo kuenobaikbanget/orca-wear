@@ -46,6 +46,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ChatRepositoryState(
     val config: AppConfig = ConfigLoader.defaultFallbackConfig,
@@ -99,6 +101,8 @@ class ChatRepository(private val application: Application) {
     private var streamOwner = StreamOwner.NONE
     private var inFlightCount = 0
     private val awaitingReplyTimeoutJobs = ConcurrentHashMap<String, Job>()
+    private val statusRequestSeq = AtomicInteger(0)
+    private val configSyncInFlight = AtomicBoolean(false)
 
     // Transient external input (system voice recognizer / RemoteInput keyboard)
     // tracking: while set, a backgrounded MainActivity is treated as a short
@@ -204,9 +208,11 @@ class ChatRepository(private val application: Application) {
     // --- Bridge status, automations & OTA config sync (Phase 2) --------------
 
     fun refreshBridgeStatus(botId: String? = null) {
+        val requestId = statusRequestSeq.incrementAndGet()
         scope.launch {
             val bot = resolveBot(botId)
             if (bot == null) {
+                if (statusRequestSeq.get() != requestId) return@launch
                 _state.update {
                     it.copy(
                         bridgeStatus = it.bridgeStatus.copy(
@@ -224,6 +230,7 @@ class ChatRepository(private val application: Application) {
                 )
             }
             val result = bridgeClient.fetchStatus(bot)
+            if (statusRequestSeq.get() != requestId) return@launch
             val errorMessage = when (result) {
                 is BridgeStatusResult.DemoMode -> DEMO_MODE_BRIDGE_MESSAGE
                 is BridgeStatusResult.Failure -> conciseErrorReason(result.reason)
@@ -241,16 +248,22 @@ class ChatRepository(private val application: Application) {
     fun triggerAutomation(automationId: String, botId: String? = null) {
         if (automationId.isBlank()) return
         scope.launch {
-            val current = _state.value
-            if (automationId in current.bridgeStatus.runningAutomationIds) return@launch
             val bot = resolveBot(botId) ?: return@launch
-            _state.update {
-                it.copy(
-                    bridgeStatus = it.bridgeStatus.copy(
-                        runningAutomationIds = it.bridgeStatus.runningAutomationIds + automationId
+            var acquired = false
+            _state.update { state ->
+                if (automationId in state.bridgeStatus.runningAutomationIds) {
+                    acquired = false
+                    state
+                } else {
+                    acquired = true
+                    state.copy(
+                        bridgeStatus = state.bridgeStatus.copy(
+                            runningAutomationIds = state.bridgeStatus.runningAutomationIds + automationId
+                        )
                     )
-                )
+                }
             }
+            if (!acquired) return@launch
             try {
                 val result = bridgeClient.runAutomation(bot, automationId)
                 val errorMessage = when (result) {
@@ -291,84 +304,107 @@ class ChatRepository(private val application: Application) {
      * in-memory, restarting the ntfy stream when its endpoint/credentials changed.
      */
     fun syncConfigFromBridge(botId: String? = null) {
+        if (!configSyncInFlight.compareAndSet(false, true)) return
         scope.launch {
-            val current = _state.value
-            val bot = if (botId != null) {
-                resolveBot(botId)
-            } else {
-                current.config.bots.firstOrNull { it.webhookUrl.isNotBlank() } ?: resolveBot(null)
-            }
-            if (bot == null) {
-                _state.update {
-                    it.copy(configSync = ConfigSyncUiState(SyncState.ERROR, "Bot tidak ditemukan"))
+            try {
+                val initial = _state.value
+                val bot = if (botId != null) {
+                    resolveBot(botId)
+                } else {
+                    initial.config.bots.firstOrNull { it.webhookUrl.isNotBlank() } ?: resolveBot(null)
                 }
-                haptics.play(HapticCue.ERROR)
-                return@launch
-            }
-            _state.update { it.copy(configSync = ConfigSyncUiState(SyncState.LOADING, "Menyinkronkan…")) }
-            when (val result = bridgeClient.fetchClientConfig(bot)) {
-                is BridgeConfigSyncResult.Success -> {
-                    val merged = ConfigLoader.mergeSyncedConfig(current.config, result.config)
-                    val saved = ConfigLoader.saveExternalConfig(application, merged)
-                    if (!saved) {
+                if (bot == null) {
+                    _state.update {
+                        it.copy(configSync = ConfigSyncUiState(SyncState.ERROR, "Bot tidak ditemukan"))
+                    }
+                    haptics.play(HapticCue.ERROR)
+                    return@launch
+                }
+                _state.update { it.copy(configSync = ConfigSyncUiState(SyncState.LOADING, "Menyinkronkan…")) }
+                when (val result = bridgeClient.fetchClientConfig(bot)) {
+                    is BridgeConfigSyncResult.Success -> {
+                        // Re-read the latest state after the network call so we never
+                        // merge against a stale config snapshot or snap back activeBotId.
+                        val latest = _state.value
+                        val merged = ConfigLoader.mergeSyncedConfig(
+                            current = latest.config,
+                            synced = result.config,
+                            explicitQuickReplyBotIds = result.explicitQuickReplyBotIds,
+                            explicitAccentBotIds = result.explicitAccentBotIds
+                        )
+                        val saved = ConfigLoader.saveExternalConfig(application, merged)
+                        if (!saved) {
+                            _state.update {
+                                it.copy(configSync = ConfigSyncUiState(SyncState.ERROR, "Gagal menyimpan config"))
+                            }
+                            haptics.play(HapticCue.ERROR)
+                            return@launch
+                        }
+                        configFingerprint = ConfigLoader.configFingerprint(
+                            ConfigLoader.externalConfigFile(application)
+                        )
+                        val resolvedBotId = resolveBotId(merged, latest.activeBotId)
+                        val messages = store.getMessages(resolvedBotId)
+                        val messageCounts = store.getMessageCounts(merged.bots.map { it.id })
+                        val unreadCounts = store.getUnreadCounts()
+                        val pendingAttention = store.getPendingAttentionBotIds()
+                        _state.update { state ->
+                            state.copy(
+                                config = merged,
+                                configSource = ConfigSource.EXTERNAL_LOCAL,
+                                activeBotId = resolvedBotId,
+                                messages = messages,
+                                messageCounts = messageCounts,
+                                unreadCountsByBot = unreadCounts,
+                                pendingAttentionBotIds = pendingAttention,
+                                configSync = ConfigSyncUiState(SyncState.SUCCESS, "Config diperbarui")
+                            )
+                        }
+                        if (merged.ntfyBaseUrl != latest.config.ntfyBaseUrl ||
+                            merged.ntfyTopic != latest.config.ntfyTopic ||
+                            merged.ntfyToken != latest.config.ntfyToken
+                        ) {
+                            restartStreamIfActive()
+                        }
+                        runCatching {
+                            TileService.getUpdater(application).requestUpdate(OrcaWearTileService::class.java)
+                        }
+                        ComplicationUpdater.requestUpdate(application)
+                        haptics.play(HapticCue.SENT)
+                    }
+                    is BridgeConfigSyncResult.DemoMode -> {
                         _state.update {
-                            it.copy(configSync = ConfigSyncUiState(SyncState.ERROR, "Gagal menyimpan config"))
+                            it.copy(configSync = ConfigSyncUiState(SyncState.ERROR, DEMO_MODE_BRIDGE_MESSAGE))
                         }
                         haptics.play(HapticCue.ERROR)
-                        return@launch
                     }
-                    configFingerprint = ConfigLoader.configFingerprint(
-                        ConfigLoader.externalConfigFile(application)
-                    )
-                    val resolvedBotId = resolveBotId(merged, current.activeBotId)
-                    _state.update { state ->
-                        state.copy(
-                            config = merged,
-                            configSource = ConfigSource.EXTERNAL_LOCAL,
-                            activeBotId = resolvedBotId,
-                            messages = store.getMessages(resolvedBotId),
-                            messageCounts = store.getMessageCounts(merged.bots.map { it.id }),
-                            unreadCountsByBot = store.getUnreadCounts(),
-                            pendingAttentionBotIds = store.getPendingAttentionBotIds(),
-                            configSync = ConfigSyncUiState(SyncState.SUCCESS, "Config diperbarui")
-                        )
-                    }
-                    if (merged.ntfyBaseUrl != current.config.ntfyBaseUrl ||
-                        merged.ntfyTopic != current.config.ntfyTopic ||
-                        merged.ntfyToken != current.config.ntfyToken
-                    ) {
-                        restartStreamIfActive()
-                    }
-                    runCatching {
-                        TileService.getUpdater(application).requestUpdate(OrcaWearTileService::class.java)
-                    }
-                    ComplicationUpdater.requestUpdate(application)
-                    haptics.play(HapticCue.SENT)
-                }
-                is BridgeConfigSyncResult.DemoMode -> {
-                    _state.update {
-                        it.copy(configSync = ConfigSyncUiState(SyncState.ERROR, DEMO_MODE_BRIDGE_MESSAGE))
-                    }
-                    haptics.play(HapticCue.ERROR)
-                }
-                is BridgeConfigSyncResult.Failure -> {
-                    _state.update {
-                        it.copy(
-                            configSync = ConfigSyncUiState(
-                                SyncState.ERROR,
-                                conciseErrorReason(result.reason)
+                    is BridgeConfigSyncResult.Failure -> {
+                        _state.update {
+                            it.copy(
+                                configSync = ConfigSyncUiState(
+                                    SyncState.ERROR,
+                                    conciseErrorReason(result.reason)
+                                )
                             )
-                        )
+                        }
+                        haptics.play(HapticCue.ERROR)
                     }
-                    haptics.play(HapticCue.ERROR)
                 }
+            } finally {
+                configSyncInFlight.set(false)
             }
         }
     }
 
     /** Resets the transient config-sync banner (e.g. when the sheet closes). */
     fun clearConfigSyncFeedback() {
-        _state.update { it.copy(configSync = ConfigSyncUiState()) }
+        _state.update {
+            if (it.configSync.syncState == SyncState.LOADING) {
+                it
+            } else {
+                it.copy(configSync = ConfigSyncUiState())
+            }
+        }
     }
 
     // --- Foreground / background lifecycle -----------------------------------

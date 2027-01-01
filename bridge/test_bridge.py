@@ -2182,6 +2182,11 @@ class StatusAndClientConfigEndpointTest(unittest.TestCase):
             self.assertEqual(200, status)
             status, _ = http_get_auth(self.base + "/status?bot=cola", token="global-secret")
             self.assertEqual(401, status)
+            # whitespace around bot query param must not bypass per-bot auth
+            status, _ = http_get_auth(self.base + "/status?bot=%20cola%20", token="global-secret")
+            self.assertEqual(401, status)
+            status, _ = http_get_auth(self.base + "/status?bot=%20cola%20", token="cola-secret")
+            self.assertEqual(200, status)
 
     def test_client_config_requires_auth(self):
         status, body = http_get_auth(self.base + "/client-config")
@@ -2314,6 +2319,122 @@ class ClientConfigBuildTest(unittest.TestCase):
         config["client_config"] = {"ntfy_token": "NESTED-RO"}
         payload = bridge.build_client_config(config)
         self.assertEqual("NESTED-RO", payload["ntfyToken"])
+
+    def test_client_config_empty_nested_ntfy_token_falls_back_to_top_level(self):
+        config = self._config()
+        config["client_ntfy_token"] = "TOP-RO"
+        config["client_config"] = {"ntfy_token": ""}
+        payload = bridge.build_client_config(config)
+        self.assertEqual("TOP-RO", payload["ntfyToken"])
+
+    def test_filter_client_config_for_auth_scopes_explicit_bot_tokens(self):
+        config = self._config()
+        config["client_config"] = {
+            "bots": [
+                {"id": "cola", "name": "Cola", "webhookToken": "cola-secret"},
+                {"id": "betmen", "name": "Betmen", "webhookToken": "betmen-secret"},
+            ]
+        }
+        full = bridge.build_client_config(config)
+        # Global token receives all configured tokens.
+        for_global = bridge.filter_client_config_for_auth(config, full, "Bearer global-secret")
+        self.assertEqual(
+            {"cola": "cola-secret", "betmen": "betmen-secret"},
+            {b["id"]: b["webhookToken"] for b in for_global["bots"]},
+        )
+        # Per-bot token receives only its own matching token; sibling is blanked.
+        for_cola = bridge.filter_client_config_for_auth(config, full, "Bearer cola-secret")
+        self.assertEqual(
+            {"cola": "cola-secret", "betmen": ""},
+            {b["id"]: b["webhookToken"] for b in for_cola["bots"]},
+        )
+
+    def test_client_config_http_scopes_explicit_bot_tokens(self):
+        config = make_config(0)
+        config["client_config"] = {
+            "bots": [
+                {"id": "cola", "name": "Cola", "webhookToken": "cola-secret"},
+                {"id": "betmen", "name": "Betmen", "webhookToken": "betmen-secret"},
+            ]
+        }
+        server, port = start_server(bridge.BridgeHandler, config)
+        try:
+            status, body = http_get_auth(
+                "http://127.0.0.1:%d/client-config" % port, token="cola-secret"
+            )
+            self.assertEqual(200, status)
+            tokens = {b["id"]: b["webhookToken"] for b in body["config"]["bots"]}
+            self.assertEqual({"cola": "cola-secret", "betmen": ""}, tokens)
+            status, body = http_get_auth(
+                "http://127.0.0.1:%d/client-config" % port, token="global-secret"
+            )
+            self.assertEqual(200, status)
+            tokens = {b["id"]: b["webhookToken"] for b in body["config"]["bots"]}
+            self.assertEqual({"cola": "cola-secret", "betmen": "betmen-secret"}, tokens)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_header_safe_strips_crlf(self):
+        self.assertEqual("CI Priority: 5", bridge._header_safe("CI\r\nPriority: 5"))
+        self.assertEqual("a b", bridge._header_safe("a\nb"))
+
+    def test_oversized_body_returns_413(self):
+        import http.client
+        server, port = start_server(bridge.BridgeHandler, make_config(0))
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.putrequest("POST", "/notify")
+            conn.putheader("Authorization", "Bearer global-secret")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(bridge.MAX_BODY_BYTES + 1))
+            conn.endheaders()
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(413, response.status)
+            self.assertFalse(body["ok"])
+            self.assertEqual("close", response.getheader("Connection"))
+        finally:
+            conn.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_non_string_bot_rejected_400(self):
+        server, port = start_server(bridge.BridgeHandler, make_config(0))
+        try:
+            status, body = http_post(
+                "http://127.0.0.1:%d/notify" % port,
+                {"bot": ["cola"], "text": "hi"},
+                token="global-secret",
+            )
+            self.assertEqual(400, status)
+            self.assertFalse(body["ok"])
+            status, body = http_post(
+                "http://127.0.0.1:%d/automations/run" % port,
+                {"bot": 123, "id": "nightly"},
+                token="global-secret",
+            )
+            self.assertEqual(400, status)
+            self.assertFalse(body["ok"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_normalize_agent_blocked_sorted_with_waiting(self):
+        agents = [
+            {"id": "a1", "state": "error", "updatedAt": 100},
+            {"id": "a2", "state": "blocked", "updatedAt": 200},
+            {"id": "a3", "state": "working", "updatedAt": 50},
+        ]
+
+        def fake_run_orca(argv, timeout=None):
+            if argv[1:3] == ["agent", "list"]:
+                return json.dumps({"ok": True, "result": {"agents": agents}})
+            return json.dumps({"result": {}})
+
+        with mock.patch.object(bridge, "_run_orca", side_effect=fake_run_orca):
+            status = bridge.collect_orca_status({"orca_bin": "orca"})
+        self.assertEqual(["a3", "a2", "a1"], [a["id"] for a in status["agents"]])
 
     def test_normalize_agent_supports_live_orca_cli_keys(self):
         agent = bridge._normalize_agent({
@@ -2571,7 +2692,11 @@ class OrcaWatcherTest(unittest.TestCase):
         self.assertEqual("Orca", published[0]["title"])
 
     def test_agent_working_to_waiting_and_error_get_needs_attention(self):
-        for state, fragment in (("waiting", "menunggu"), ("error", "error")):
+        for state, fragment in (
+            ("waiting", "menunggu"),
+            ("blocked", "menunggu"),
+            ("error", "error"),
+        ):
             published = []
             watcher = self._watcher([
                 self._status(agents=[{"id": "a1", "name": "A", "state": "working"}]),
@@ -2582,6 +2707,20 @@ class OrcaWatcherTest(unittest.TestCase):
             self.assertEqual(1, len(published), "state=%s" % state)
             self.assertIn(fragment, published[0]["message"])
             self.assertEqual(["needs-attention"], published[0]["tags"])
+
+    def test_gate_alert_omits_actions_for_unparseable_gate_id_and_truncates_title(self):
+        published = []
+        long_title = "G" * 400
+        watcher = self._watcher([
+            self._status(),
+            self._status(gates=[{"id": "bad:id", "title": long_title}]),
+        ], published)
+        watcher.poll_once()
+        alerts = watcher.poll_once()
+        self.assertEqual(1, len(alerts))
+        self.assertIsNone(published[0]["actions"])
+        self.assertLessEqual(len(published[0]["message"]), 300)
+        self.assertTrue(published[0]["message"].endswith("…"))
 
     def test_no_alert_without_working_previous_state(self):
         published = []

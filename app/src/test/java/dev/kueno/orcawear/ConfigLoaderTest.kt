@@ -403,6 +403,53 @@ class ConfigLoaderTest {
     }
 
     @Test
+    fun `mergeSyncedConfig preserves host accentHex and omitted quickReplies`() {
+        val current = AppConfig(
+            bots = listOf(
+                BotConfig(
+                    id = "betmen",
+                    name = "Betmen",
+                    host = "VPS Dev",
+                    accentHex = "#FBBF24",
+                    webhookUrl = "https://b.example/webhook",
+                    webhookToken = "b-tok",
+                    quickReplies = listOf("Status?")
+                ),
+                BotConfig(
+                    id = "cola",
+                    name = "Cola",
+                    host = "Local PC",
+                    accentHex = "#38BDF8",
+                    quickReplies = listOf("Old")
+                )
+            )
+        )
+        val synced = AppConfig(
+            bots = listOf(
+                BotConfig(id = "betmen", name = "Betmen", host = "", accentHex = "", quickReplies = emptyList()),
+                BotConfig(id = "cola", name = "Cola", host = "New PC", accentHex = "#34D399", quickReplies = emptyList())
+            )
+        )
+
+        val merged = ConfigLoader.mergeSyncedConfig(
+            current = current,
+            synced = synced,
+            explicitQuickReplyBotIds = setOf("cola"),
+            explicitAccentBotIds = setOf("cola")
+        )
+
+        val betmen = merged.bots[0]
+        assertEquals("VPS Dev", betmen.host)
+        assertEquals("#FBBF24", betmen.accentHex)
+        assertEquals(listOf("Status?"), betmen.quickReplies)
+
+        val cola = merged.bots[1]
+        assertEquals("New PC", cola.host)
+        assertEquals("#34D399", cola.accentHex)
+        assertEquals(emptyList<String>(), cola.quickReplies)
+    }
+
+    @Test
     fun `saveConfigToFile returns false when the target path is not writable`() {
         val blocker = File(tempFolder.root, "blocker")
         blocker.writeText("i am a file, not a directory")

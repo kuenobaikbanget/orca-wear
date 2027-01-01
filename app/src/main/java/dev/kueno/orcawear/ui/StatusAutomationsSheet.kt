@@ -54,7 +54,7 @@ private val StatusPillShape = RoundedCornerShape(14.dp)
 /** Maps a raw bridge agent state to its indicator dot / pill color. Pure for unit tests. */
 internal fun agentStateColor(state: String): Color = when (state.trim().lowercase()) {
     "working", "running" -> OrcaColors.DefaultAccent
-    "waiting", "needs-attention" -> OrcaColors.LiveAmber
+    "waiting", "blocked", "needs-attention" -> OrcaColors.LiveAmber
     "error", "failed" -> OrcaColors.ErrorRed
     "done", "idle" -> OrcaColors.LiveGreen
     else -> OrcaColors.TextMuted
@@ -63,7 +63,7 @@ internal fun agentStateColor(state: String): Color = when (state.trim().lowercas
 /** Maps a raw bridge agent state to its short Indonesian pill label. Pure for unit tests. */
 internal fun agentStateLabel(state: String): String = when (state.trim().lowercase()) {
     "working", "running" -> "Kerja"
-    "waiting", "needs-attention" -> "Menunggu"
+    "waiting", "blocked", "needs-attention" -> "Menunggu"
     "error", "failed" -> "Error"
     "done", "idle" -> "Selesai"
     else -> state.trim().ifBlank { "Idle" }
@@ -250,7 +250,7 @@ fun StatusAutomationsSheet(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = gate.title,
+                            text = gate.title.ifBlank { gate.id },
                             color = OrcaColors.TextPrimary,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
@@ -272,7 +272,15 @@ fun StatusAutomationsSheet(
             }
 
             val agents = snapshot?.agents.orEmpty()
-            if (snapshot != null && agents.isEmpty()) {
+            if (snapshot == null && isLoading) {
+                item(key = "agents_loading") {
+                    Text(
+                        text = "Memuat status…",
+                        color = OrcaColors.TextMuted,
+                        fontSize = 11.sp
+                    )
+                }
+            } else if (snapshot != null && agents.isEmpty()) {
                 item(key = "agents_empty") {
                     Text(
                         text = "Tidak ada agent aktif",
@@ -371,7 +379,7 @@ private fun AgentStatusCard(agent: RemoteAgentStatus) {
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = agent.repo.ifBlank { agent.name },
+                text = agent.repo.ifBlank { agent.name.ifBlank { agent.id } },
                 color = OrcaColors.TextPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
@@ -458,7 +466,7 @@ private fun AutomationCard(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = item.name,
+                text = item.name.ifBlank { item.id },
                 color = OrcaColors.TextPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,

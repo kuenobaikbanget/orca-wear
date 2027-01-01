@@ -33,6 +33,7 @@ class BridgeClientTest {
         assertEquals("https://host", BridgeClient.deriveBridgeBaseUrl("https://host"))
         assertEquals("http://host", BridgeClient.deriveBridgeBaseUrl("  http://host/webhook  "))
         assertEquals("https://host/webhook", BridgeClient.deriveBridgeBaseUrl("https://host/webhook/webhook"))
+        assertEquals("https://host:10000", BridgeClient.deriveBridgeBaseUrl("https://host:10000/webhook?a=1#frag"))
     }
 
     @Test
@@ -42,6 +43,7 @@ class BridgeClientTest {
         assertNull(BridgeClient.deriveBridgeBaseUrl("ftp://host/webhook"))
         assertNull(BridgeClient.deriveBridgeBaseUrl("host/webhook"))
         assertNull(BridgeClient.deriveBridgeBaseUrl("https://"))
+        assertNull(BridgeClient.deriveBridgeBaseUrl("https:///webhook"))
     }
 
     // --- fetchStatus -----------------------------------------------------------
@@ -362,9 +364,10 @@ class BridgeClientTest {
     }
 
     @Test
-    fun `fetchClientConfig returns Failure when 200 body has no config`() = runTest {
+    fun `fetchStatus returns Failure on malformed 200 JSON or ok false`() = runTest {
         val server = MockWebServer()
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("<html>not json</html>"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":false}"""))
         server.start()
         try {
             val client = BridgeClient()
@@ -374,8 +377,63 @@ class BridgeClientTest {
                 webhookUrl = server.url("/webhook").toString()
             )
 
-            val result = client.fetchClientConfig(bot)
-            assertTrue(result is BridgeConfigSyncResult.Failure)
+            val malformed = client.fetchStatus(bot)
+            assertTrue(malformed is BridgeStatusResult.Failure)
+
+            val notOk = client.fetchStatus(bot)
+            assertTrue(notOk is BridgeStatusResult.Failure)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `fetchClientConfig returns Failure when 200 body has no config or ok false`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":false,"config":{"ntfyTopic":"x"}}"""))
+        server.start()
+        try {
+            val client = BridgeClient()
+            val bot = BotConfig(
+                id = "cola",
+                name = "Cola",
+                webhookUrl = server.url("/webhook").toString()
+            )
+
+            assertTrue(client.fetchClientConfig(bot) is BridgeConfigSyncResult.Failure)
+            assertTrue(client.fetchClientConfig(bot) is BridgeConfigSyncResult.Failure)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `fetchClientConfig tracks explicit quickReplies and accentHex keys`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "ok": true,
+                  "config": {
+                    "bots": [
+                      {"id": "cola", "name": "Cola", "accentHex": "#AABBCC", "quickReplies": []},
+                      {"id": "betmen", "name": "Betmen", "accentHex": ""}
+                    ]
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        server.start()
+        try {
+            val client = BridgeClient()
+            val bot = BotConfig(id = "cola", name = "Cola", webhookUrl = server.url("/webhook").toString())
+
+            val result = client.fetchClientConfig(bot) as BridgeConfigSyncResult.Success
+            assertEquals(setOf("cola"), result.explicitQuickReplyBotIds)
+            assertEquals(setOf("cola"), result.explicitAccentBotIds)
         } finally {
             server.shutdown()
         }

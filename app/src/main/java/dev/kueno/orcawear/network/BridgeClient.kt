@@ -7,8 +7,13 @@ import dev.kueno.orcawear.model.BridgeClientConfigResponse
 import dev.kueno.orcawear.model.BridgeStatusSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -29,7 +34,11 @@ sealed class BridgeAutomationResult {
 }
 
 sealed class BridgeConfigSyncResult {
-    data class Success(val config: AppConfig) : BridgeConfigSyncResult()
+    data class Success(
+        val config: AppConfig,
+        val explicitQuickReplyBotIds: Set<String>? = null,
+        val explicitAccentBotIds: Set<String>? = null
+    ) : BridgeConfigSyncResult()
     data object DemoMode : BridgeConfigSyncResult()
     data class Failure(val reason: String) : BridgeConfigSyncResult()
 }
@@ -58,13 +67,19 @@ class BridgeClient(
                     if (response.isSuccessful) {
                         val body = response.body?.string().orEmpty()
                         val snapshot = json.decodeFromString(BridgeStatusSnapshot.serializer(), body)
-                        BridgeStatusResult.Success(snapshot)
+                        if (snapshot.ok) {
+                            BridgeStatusResult.Success(snapshot)
+                        } else {
+                            BridgeStatusResult.Failure("Respons status tidak valid")
+                        }
                     } else {
                         BridgeStatusResult.Failure("HTTP ${response.code}")
                     }
                 }
             } catch (e: IllegalArgumentException) {
                 BridgeStatusResult.Failure("URL bridge tidak valid")
+            } catch (e: SerializationException) {
+                BridgeStatusResult.Failure("Respons status tidak valid")
             } catch (e: IOException) {
                 BridgeStatusResult.Failure(e.message ?: "Koneksi gagal")
             }
@@ -116,9 +131,14 @@ class BridgeClient(
                         json.decodeFromString(BridgeClientConfigResponse.serializer(), body)
                     }.getOrNull()
                     val config = parsed?.config
-                    if (parsed != null && config != null) {
+                    if (parsed != null && parsed.ok && config != null) {
+                        val (explicitQuickIds, explicitAccentIds) = extractExplicitBotFields(body)
                         // Normalize so quickReplies/trimming stay consistent with disk-loaded config.
-                        BridgeConfigSyncResult.Success(ConfigLoader.normalizeConfig(config))
+                        BridgeConfigSyncResult.Success(
+                            config = ConfigLoader.normalizeConfig(config),
+                            explicitQuickReplyBotIds = explicitQuickIds,
+                            explicitAccentBotIds = explicitAccentIds
+                        )
                     } else {
                         BridgeConfigSyncResult.Failure("Respons config tidak valid")
                     }
@@ -139,6 +159,36 @@ class BridgeClient(
             builder.header("Authorization", "Bearer ${bot.webhookToken.trim()}")
         }
         return builder
+    }
+
+    private fun extractExplicitBotFields(rawBody: String): Pair<Set<String>?, Set<String>?> {
+        return runCatching {
+            val bots = json.parseToJsonElement(rawBody)
+                .jsonObject["config"]
+                ?.jsonObject?.get("bots")
+                ?.jsonArray
+                ?: return@runCatching null to null
+            val quickIds = mutableSetOf<String>()
+            val accentIds = mutableSetOf<String>()
+            for (element in bots) {
+                val obj = element.jsonObject
+                val idPrim = obj["id"] as? JsonPrimitive
+                val id = if (idPrim != null && idPrim.isString) {
+                    idPrim.content.trim().lowercase()
+                } else {
+                    ""
+                }
+                if (id.isEmpty()) continue
+                if (obj["quickReplies"] is JsonArray) {
+                    quickIds.add(id)
+                }
+                val accentPrim = obj["accentHex"] as? JsonPrimitive
+                if (accentPrim != null && accentPrim.isString && accentPrim.content.trim().isNotEmpty()) {
+                    accentIds.add(id)
+                }
+            }
+            quickIds.toSet() to accentIds.toSet()
+        }.getOrDefault(null to null)
     }
 
     companion object {
@@ -166,7 +216,7 @@ class BridgeClient(
             val authorityStart = schemeEnd + 3
             if (trimmed.length <= authorityStart) return null
 
-            var base = trimmed
+            var base = trimmed.substringBefore('?').substringBefore('#')
             // Strip trailing slashes but never eat into the scheme's "//".
             while (base.length > authorityStart && base.endsWith("/")) {
                 base = base.dropLast(1)
@@ -180,6 +230,8 @@ class BridgeClient(
                     base = base.dropLast(1)
                 }
             }
+            val authority = base.substring(authorityStart).substringBefore('/')
+            if (authority.isBlank()) return null
             return base
         }
 

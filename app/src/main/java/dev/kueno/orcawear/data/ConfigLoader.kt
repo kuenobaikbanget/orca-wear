@@ -24,6 +24,7 @@ object ConfigLoader {
     const val EXAMPLE_CONFIG_FILENAME = "bots.example.json"
     const val MAX_QUICK_REPLIES = 6
     const val MAX_QUICK_REPLY_LENGTH = 32
+    private val fileWriteLock = Any()
 
     val json = Json {
         ignoreUnknownKeys = true
@@ -167,13 +168,26 @@ object ConfigLoader {
      *
      * Secret/endpoint fields are NEVER clobbered with blanks: the bridge
      * intentionally omits `ntfyToken` unless a dedicated watch read-only token is
-     * configured, and per-bot `webhookUrl`/`webhookToken` may be omitted so OTA
-     * sync never breaks auth. When the synced payload provides a non-blank value
-     * it wins. `quickReplies` are taken from the synced bot even when empty (an
-     * explicit empty list clears them); a completely empty `synced.bots` keeps
-     * the current bot list.
+     * configured, and per-bot `webhookUrl`/`webhookToken`/`host`/`accentHex` may
+     * be omitted so OTA sync never breaks auth or visual branding. When the
+     * synced payload provides a non-blank value it wins.
+     *
+     * When [explicitQuickReplyBotIds] is provided (from raw JSON inspection in
+     * [dev.kueno.orcawear.network.BridgeClient]), omitted `quickReplies` keys
+     * preserve existing quick replies while an explicit `[]` clears them. When
+     * `null`, every synced bot's `quickReplies` list is applied as-is.
+     * Similarly, [explicitAccentBotIds] preserves existing `accentHex` when the
+     * server omitted or blanked it (preventing normalization to the default cyan).
      */
-    fun mergeSyncedConfig(current: AppConfig, synced: AppConfig): AppConfig {
+    fun mergeSyncedConfig(
+        current: AppConfig,
+        synced: AppConfig,
+        explicitQuickReplyBotIds: Set<String>? = null,
+        explicitAccentBotIds: Set<String>? = null
+    ): AppConfig {
+        val rawAccentById = synced.bots
+            .filter { it.id.isNotBlank() }
+            .associate { it.id.trim().lowercase() to it.accentHex.trim() }
         val normalized = normalizeConfig(synced)
         val mergedBots = if (normalized.bots.isEmpty()) {
             current.bots
@@ -185,7 +199,25 @@ object ConfigLoader {
                 if (existing == null) {
                     syncedBot
                 } else {
+                    val lowerId = syncedBot.id.lowercase()
+                    val hasExplicitAccent = if (explicitAccentBotIds != null) {
+                        lowerId in explicitAccentBotIds
+                    } else {
+                        !rawAccentById[lowerId].isNullOrBlank()
+                    }
+                    val hasExplicitQuickReplies = explicitQuickReplyBotIds == null ||
+                        lowerId in explicitQuickReplyBotIds
                     syncedBot.copy(
+                        host = if (syncedBot.host.isBlank()) {
+                            existing.host
+                        } else {
+                            syncedBot.host
+                        },
+                        accentHex = if (hasExplicitAccent) {
+                            syncedBot.accentHex
+                        } else {
+                            existing.accentHex
+                        },
                         webhookUrl = if (syncedBot.webhookUrl.isBlank()) {
                             existing.webhookUrl
                         } else {
@@ -195,6 +227,11 @@ object ConfigLoader {
                             existing.webhookToken
                         } else {
                             syncedBot.webhookToken
+                        },
+                        quickReplies = if (hasExplicitQuickReplies) {
+                            syncedBot.quickReplies
+                        } else {
+                            existing.quickReplies
                         }
                     )
                 }
@@ -238,17 +275,24 @@ object ConfigLoader {
      * Mirrors `ChatStore.saveToDisk`.
      */
     fun saveConfigToFile(targetFile: File, config: AppConfig): Boolean {
-        return runCatching {
-            targetFile.parentFile?.mkdirs()
-            val encoded = json.encodeToString(AppConfig.serializer(), config)
-            val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
-            tmpFile.writeText(encoded, Charsets.UTF_8)
-            if (!tmpFile.renameTo(targetFile)) {
-                targetFile.writeText(encoded, Charsets.UTF_8)
-                tmpFile.delete()
+        return synchronized(fileWriteLock) {
+            var tmpFile: File? = null
+            runCatching {
+                targetFile.parentFile?.mkdirs()
+                val encoded = json.encodeToString(AppConfig.serializer(), config)
+                val tmp = File(targetFile.parentFile, "${targetFile.name}.tmp")
+                tmpFile = tmp
+                tmp.writeText(encoded, Charsets.UTF_8)
+                if (!tmp.renameTo(targetFile)) {
+                    targetFile.writeText(encoded, Charsets.UTF_8)
+                    tmp.delete()
+                }
+                true
+            }.getOrElse {
+                runCatching { tmpFile?.delete() }
+                false
             }
-            true
-        }.getOrDefault(false)
+        }
     }
 
     /**
