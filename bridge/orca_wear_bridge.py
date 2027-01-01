@@ -146,17 +146,32 @@ def is_authorized_any_token(config, auth_header):
 def authorize_host_endpoint(config, auth_header, bot_id=None):
     """Auth for host-level endpoints (/status, /client-config, /notify, /automations/run).
 
-    When a bot id is supplied and matches a configured bot, the per-bot token
-    rule applies (expected_webhook_token); otherwise any configured token
-    (global or per-bot) is accepted via is_authorized_any_token.
+    When a bot id is supplied and matches a configured bot, either that bot's
+    configured token or the host-level global `webhook_token` is accepted
+    (constant-time across all candidates without early exit; sibling bots'
+    tokens are rejected). Otherwise any configured token (global or per-bot)
+    is accepted via is_authorized_any_token. Fails closed when no token is set.
     """
     if bot_id:
         bot_cfg = get_bot_config(config, bot_id)
         if bot_cfg is not None:
-            return token_matches(
-                extract_bearer_token(auth_header),
-                expected_webhook_token(config, bot_cfg),
-            )
+            provided = extract_bearer_token(auth_header)
+            if not provided:
+                return False
+            candidates = []
+            bot_expected = expected_webhook_token(config, bot_cfg)
+            if bot_expected:
+                candidates.append(bot_expected)
+            global_token = str(config.get("webhook_token") or "")
+            if global_token:
+                candidates.append(global_token)
+            if not candidates:
+                return False
+            matched = False
+            for expected in candidates:
+                if token_matches(provided, expected):
+                    matched = True
+            return matched
     return is_authorized_any_token(config, auth_header)
 
 

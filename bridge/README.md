@@ -41,7 +41,8 @@ Host-level endpoints (auth: `Authorization: Bearer <token>`, where `<token>` is 
 global `webhook_token` **or** any configured bot token — checked with
 `hmac.compare_digest` over all candidates without early exit, failing closed when
 no token is configured; when the request carries a `bot` field/`?bot=` that matches
-a configured bot, that bot's token rule applies instead):
+a configured bot, either that bot's token or the global `webhook_token` is accepted,
+while sibling bots' tokens are rejected):
 
 - `POST /notify` → proactive push hook (see below)
 - `GET /status` → live Orca agents / automations / pending gates (see below)

@@ -1769,8 +1769,16 @@ class AnyTokenAuthTest(unittest.TestCase):
     def test_authorize_host_endpoint_per_bot_rule(self):
         config = self._config()
         self.assertTrue(bridge.authorize_host_endpoint(config, "Bearer ta", "a"))
-        # per-bot token wins: the global token is rejected for bot "a"
-        self.assertFalse(bridge.authorize_host_endpoint(config, "Bearer global", "a"))
+        # host-level global token is also accepted for control-plane clients targeting a bot
+        self.assertTrue(bridge.authorize_host_endpoint(config, "Bearer global", "a"))
+        # sibling bot's token is still rejected when targeting bot "a"
+        self.assertFalse(bridge.authorize_host_endpoint(config, "Bearer tb", "a"))
+        self.assertFalse(bridge.authorize_host_endpoint(config, "Bearer nope", "a"))
+        self.assertFalse(bridge.authorize_host_endpoint(config, None, "a"))
+        # fail-closed when neither bot nor global token is configured
+        self.assertFalse(
+            bridge.authorize_host_endpoint({"bots": {"a": {}}}, "Bearer x", "a")
+        )
         # unknown bot id falls back to any-token
         self.assertTrue(bridge.authorize_host_endpoint(config, "Bearer global", "zzz"))
         self.assertTrue(bridge.authorize_host_endpoint(config, "Bearer tb", "zzz"))
@@ -1836,8 +1844,12 @@ class NotifyEndpointTest(unittest.TestCase):
         status, body = self._post({"bot": "cola", "text": "hi"}, token="cola-secret")
         self.assertEqual(200, status)
         self.assertEqual("Cola", MockNtfyHandler.received[-1]["title"])
-        # per-bot token wins: global token is rejected when bot has its own
+        # host-level global token is also accepted when targeting a configured bot
         status, _ = self._post({"bot": "cola", "text": "hi"}, token="global-secret")
+        self.assertEqual(200, status)
+        self.assertEqual("Cola", MockNtfyHandler.received[-1]["title"])
+        # sibling bot's token is rejected when targeting "cola"
+        status, _ = self._post({"bot": "cola", "text": "hi"}, token="small-secret")
         self.assertEqual(401, status)
         # bot without its own token falls back to the global token rule
         status, _ = self._post({"bot": "betmen", "text": "hi"}, token="global-secret")
@@ -2183,16 +2195,28 @@ class StatusAndClientConfigEndpointTest(unittest.TestCase):
     def test_status_bot_query_param_uses_per_bot_token(self):
         sentinel = {"ok": True, "host": "H", "updatedAtMs": 1,
                     "agents": [], "automations": [], "pendingGates": []}
-        with mock.patch.object(bridge, "collect_orca_status", return_value=sentinel):
-            status, _ = http_get_auth(self.base + "/status?bot=cola", token="cola-secret")
-            self.assertEqual(200, status)
-            status, _ = http_get_auth(self.base + "/status?bot=cola", token="global-secret")
-            self.assertEqual(401, status)
-            # whitespace around bot query param must not bypass per-bot auth
-            status, _ = http_get_auth(self.base + "/status?bot=%20cola%20", token="global-secret")
-            self.assertEqual(401, status)
-            status, _ = http_get_auth(self.base + "/status?bot=%20cola%20", token="cola-secret")
-            self.assertEqual(200, status)
+        self.config["bots"]["sibling"] = {
+            "display_name": "Sibling",
+            "token": "sibling-secret",
+            "mode": "command",
+            "argv": ECHO_ARGV,
+        }
+        try:
+            with mock.patch.object(bridge, "collect_orca_status", return_value=sentinel):
+                status, _ = http_get_auth(self.base + "/status?bot=cola", token="cola-secret")
+                self.assertEqual(200, status)
+                # host-level global token is also accepted when targeting a configured bot
+                status, _ = http_get_auth(self.base + "/status?bot=cola", token="global-secret")
+                self.assertEqual(200, status)
+                # sibling bot token is rejected (including with whitespace around bot query param)
+                status, _ = http_get_auth(self.base + "/status?bot=cola", token="sibling-secret")
+                self.assertEqual(401, status)
+                status, _ = http_get_auth(self.base + "/status?bot=%20cola%20", token="sibling-secret")
+                self.assertEqual(401, status)
+                status, _ = http_get_auth(self.base + "/status?bot=%20cola%20", token="cola-secret")
+                self.assertEqual(200, status)
+        finally:
+            self.config["bots"].pop("sibling", None)
 
     def test_client_config_requires_auth(self):
         status, body = http_get_auth(self.base + "/client-config")
@@ -2590,11 +2614,26 @@ class AutomationsRunEndpointTest(unittest.TestCase):
                 self.assertIn("Automation job-1 selesai.", notice["body"])
                 with open(log, "r", encoding="utf-8") as handle:
                     self.assertIn("automations run job-1 --json", handle.read())
-                # per-bot token rule: global token rejected for bot cola
+                # host-level global token is also accepted when targeting bot cola
+                MockNtfyHandler.reset()
                 status, _ = http_post(
                     base + "/automations/run",
                     {"id": "job-2", "bot": "cola"},
                     token="global-secret",
+                )
+                self.assertEqual(202, status)
+                self.assertTrue(MockNtfyHandler.event.wait(timeout=15))
+                # sibling bot token is rejected when targeting bot cola
+                config["bots"]["sibling"] = {
+                    "display_name": "Sibling",
+                    "token": "sibling-secret",
+                    "mode": "command",
+                    "argv": ECHO_ARGV,
+                }
+                status, _ = http_post(
+                    base + "/automations/run",
+                    {"id": "job-3", "bot": "cola"},
+                    token="sibling-secret",
                 )
                 self.assertEqual(401, status)
             finally:
