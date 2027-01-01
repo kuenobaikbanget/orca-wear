@@ -2,6 +2,9 @@ package dev.kueno.orcawear.ui
 
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -185,6 +189,69 @@ private fun rememberAttachmentImageState(
     return state
 }
 
+private const val IMAGE_MOTION_DURATION_MS = 180
+private const val FULLSCREEN_ENTRANCE_START_SCALE = 0.96f
+
+@Composable
+private fun rememberThumbnailFadeModifier(
+    imageUrl: String,
+    imageState: AttachmentImageState,
+    animationsEnabled: Boolean
+): Modifier {
+    val reveal = remember(imageUrl) {
+        Animatable(if (imageState is AttachmentImageState.Loading) 0f else 1f)
+    }
+    LaunchedEffect(imageUrl, imageState, animationsEnabled) {
+        if (imageState is AttachmentImageState.Loading) {
+            reveal.snapTo(0f)
+        } else if (animationsEnabled) {
+            reveal.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = IMAGE_MOTION_DURATION_MS,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        } else {
+            reveal.snapTo(1f)
+        }
+    }
+    return Modifier.graphicsLayer {
+        alpha = if (imageState is AttachmentImageState.Loading) 1f else reveal.value
+    }
+}
+
+@Composable
+private fun rememberFullscreenEntranceModifier(
+    imageUrl: String,
+    imageState: AttachmentImageState,
+    animationsEnabled: Boolean
+): Modifier {
+    val entrance = remember(imageUrl, imageState) {
+        Animatable(if (animationsEnabled) 0f else 1f)
+    }
+    LaunchedEffect(imageUrl, imageState, animationsEnabled) {
+        if (animationsEnabled) {
+            entrance.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = IMAGE_MOTION_DURATION_MS,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        } else {
+            entrance.snapTo(1f)
+        }
+    }
+    return Modifier.graphicsLayer {
+        alpha = entrance.value
+        val scale = FULLSCREEN_ENTRANCE_START_SCALE +
+            (1f - FULLSCREEN_ENTRANCE_START_SCALE) * entrance.value
+        scaleX = scale
+        scaleY = scale
+    }
+}
+
 private val AttachmentPreviewShape = RoundedCornerShape(12.dp)
 
 /**
@@ -201,13 +268,17 @@ fun AttachmentImagePreview(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    when (val imageState = rememberAttachmentImageState(imageUrl, ntfyBaseUrl, ntfyToken)) {
+    val imageState = rememberAttachmentImageState(imageUrl, ntfyBaseUrl, ntfyToken)
+    val animationsEnabled = rememberAnimationsEnabled()
+    val fadeModifier = rememberThumbnailFadeModifier(imageUrl, imageState, animationsEnabled)
+    when (imageState) {
         is AttachmentImageState.Ready -> {
             Image(
                 bitmap = imageState.bitmap,
                 contentDescription = attachmentName ?: "Lampiran gambar",
                 contentScale = ContentScale.Crop,
                 modifier = modifier
+                    .then(fadeModifier)
                     .fillMaxWidth()
                     .heightIn(max = 120.dp)
                     .clip(AttachmentPreviewShape)
@@ -219,6 +290,7 @@ fun AttachmentImagePreview(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = modifier
+                    .then(fadeModifier)
                     .fillMaxWidth()
                     .clip(AttachmentPreviewShape)
                     .background(OrcaColors.CardSurface)
@@ -238,6 +310,7 @@ fun AttachmentImagePreview(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = modifier
+                    .then(fadeModifier)
                     .fillMaxWidth()
                     .height(96.dp)
                     .clip(AttachmentPreviewShape)
@@ -270,6 +343,12 @@ fun FullscreenImageViewer(
     onDismiss: () -> Unit
 ) {
     val imageState = rememberAttachmentImageState(imageUrl, ntfyBaseUrl, ntfyToken)
+    val animationsEnabled = rememberAnimationsEnabled()
+    val contentEntranceModifier = rememberFullscreenEntranceModifier(
+        imageUrl = imageUrl,
+        imageState = imageState,
+        animationsEnabled = animationsEnabled
+    )
     val swipeState = rememberSwipeToDismissBoxState()
     val currentOnDismiss by rememberUpdatedState(onDismiss)
 
@@ -310,21 +389,25 @@ fun FullscreenImageViewer(
                             bitmap = imageState.bitmap,
                             contentDescription = attachmentName ?: "Gambar",
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(contentEntranceModifier)
                         )
 
                         AttachmentImageState.Failed -> Text(
                             text = "Gagal muat gambar",
                             color = OrcaColors.ErrorRed,
                             fontSize = 12.sp,
-                            maxLines = 1
+                            maxLines = 1,
+                            modifier = contentEntranceModifier
                         )
 
                         AttachmentImageState.Loading -> Text(
                             text = "Memuat gambar…",
                             color = OrcaColors.TextMuted,
                             fontSize = 12.sp,
-                            maxLines = 1
+                            maxLines = 1,
+                            modifier = contentEntranceModifier
                         )
                     }
                 }

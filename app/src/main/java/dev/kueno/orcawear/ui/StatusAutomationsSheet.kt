@@ -1,5 +1,14 @@
 package dev.kueno.orcawear.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -20,7 +29,10 @@ import androidx.compose.ui.res.painterResource
 import dev.kueno.orcawear.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,6 +62,17 @@ import dev.kueno.orcawear.ui.theme.OrcaColors
 // Hoisted immutable shapes (previously allocated on every recomposition).
 private val StatusCardShape = RoundedCornerShape(18.dp)
 private val StatusPillShape = RoundedCornerShape(14.dp)
+private const val STATUS_ENTRANCE_DURATION_MS = 180
+private const val STATUS_LABEL_DURATION_MS = 160
+private const val STATUS_ERROR_EXIT_DURATION_MS = 140
+
+private data class AgentPillUiState(val label: String, val color: Color)
+
+private data class AutomationPillUiState(
+    val label: String,
+    val background: Color,
+    val textColor: Color
+)
 
 /** Maps a raw bridge agent state to its indicator dot / pill color. Pure for unit tests. */
 internal fun agentStateColor(state: String): Color = when (state.trim().lowercase()) {
@@ -112,6 +135,26 @@ fun StatusAutomationsSheet(
     val errorMessage = statusState.errorMessage
     val isLoading = statusState.syncState == SyncState.LOADING
     val subtitle = snapshot?.host?.ifBlank { bot.name } ?: bot.name
+    val gates = snapshot?.pendingGates.orEmpty()
+    val agents = snapshot?.agents.orEmpty()
+    val automations = snapshot?.automations.orEmpty()
+    val animationsEnabled = rememberAnimationsEnabled() && !isBackgroundPreview
+    val contentEntranceModifier = rememberEntranceModifier(
+        animate = snapshot != null,
+        animationsEnabled = animationsEnabled,
+        durationMillis = STATUS_ENTRANCE_DURATION_MS
+    )
+    val gatesEntranceModifier = rememberEntranceModifier(
+        animate = gates.isNotEmpty(),
+        animationsEnabled = animationsEnabled,
+        durationMillis = STATUS_ENTRANCE_DURATION_MS
+    )
+    var lastErrorMessage by remember { mutableStateOf(errorMessage) }
+    LaunchedEffect(errorMessage) {
+        if (errorMessage != null) {
+            lastErrorMessage = errorMessage
+        }
+    }
 
     Scaffold(
         positionIndicator = { PositionIndicator(scalingLazyListState = listState) },
@@ -140,85 +183,114 @@ fun StatusAutomationsSheet(
                 )
         ) {
             item(key = "header") {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 4.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Status & Otomasi",
-                            color = OrcaColors.TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = subtitle,
-                            color = OrcaColors.TextMuted,
-                            fontSize = 10.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Box(
-                        contentAlignment = Alignment.Center,
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .clip(StatusPillShape)
-                            .background(
-                                if (isLoading) OrcaColors.SecondaryButtonSurface else OrcaColors.PrimaryWhite
-                            )
-                            .wearPressClickable(
-                                enabled = !isBackgroundPreview && !isLoading,
-                                onClick = onRefresh
-                            )
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                painter = painterResource(id = R.drawable.ic_refresh),
-                                contentDescription = "Refresh status",
-                                tint = if (isLoading) OrcaColors.TextSecondary else OrcaColors.PureBlack,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isLoading) "Memuat…" else "Refresh",
-                                color = if (isLoading) OrcaColors.TextSecondary else OrcaColors.PureBlack,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
+                                text = "Status & Otomasi",
+                                color = OrcaColors.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            Text(
+                                text = subtitle,
+                                color = OrcaColors.TextMuted,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(StatusPillShape)
+                                .background(
+                                    if (isLoading) OrcaColors.SecondaryButtonSurface else OrcaColors.PrimaryWhite
+                                )
+                                .wearPressClickable(
+                                    enabled = !isBackgroundPreview && !isLoading,
+                                    onClick = onRefresh
+                                )
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_refresh),
+                                    contentDescription = "Refresh status",
+                                    tint = if (isLoading) OrcaColors.TextSecondary else OrcaColors.PureBlack,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Crossfade(
+                                    targetState = isLoading,
+                                    animationSpec = if (animationsEnabled) {
+                                        tween(STATUS_LABEL_DURATION_MS)
+                                    } else {
+                                        snap()
+                                    },
+                                    label = "refreshLabel"
+                                ) { loading ->
+                                    Text(
+                                        text = if (loading) "Memuat…" else "Refresh",
+                                        color = if (loading) {
+                                            OrcaColors.TextSecondary
+                                        } else {
+                                            OrcaColors.PureBlack
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    AnimatedVisibility(
+                        visible = errorMessage != null,
+                        enter = if (animationsEnabled) {
+                            fadeIn(tween(STATUS_LABEL_DURATION_MS)) +
+                                slideInVertically(tween(STATUS_LABEL_DURATION_MS)) { -it / 8 }
+                        } else {
+                            EnterTransition.None
+                        },
+                        exit = if (animationsEnabled) {
+                            fadeOut(tween(STATUS_ERROR_EXIT_DURATION_MS))
+                        } else {
+                            ExitTransition.None
+                        },
+                        label = "statusErrorBanner"
+                    ) {
+                        Column {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(StatusCardShape)
+                                    .background(OrcaColors.CardSurface)
+                                    .border(1.dp, OrcaColors.ErrorRed.copy(alpha = 0.5f), StatusCardShape)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = (errorMessage ?: lastErrorMessage).orEmpty(),
+                                    color = OrcaColors.ErrorRed,
+                                    fontSize = 11.sp,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            if (errorMessage != null) {
-                item(key = "error_banner") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(StatusCardShape)
-                            .background(OrcaColors.CardSurface)
-                            .border(1.dp, OrcaColors.ErrorRed.copy(alpha = 0.5f), StatusCardShape)
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
-                    ) {
-                        Text(
-                            text = errorMessage,
-                            color = OrcaColors.ErrorRed,
-                            fontSize = 11.sp,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-
-            val gates = snapshot?.pendingGates.orEmpty()
             if (gates.isNotEmpty()) {
                 item(key = "gates_label") {
                     Text(
@@ -226,7 +298,7 @@ fun StatusAutomationsSheet(
                         color = OrcaColors.LiveAmber,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                        modifier = gatesEntranceModifier.padding(top = 8.dp, bottom = 2.dp)
                     )
                 }
                 itemsIndexed(
@@ -235,7 +307,7 @@ fun StatusAutomationsSheet(
                 ) { _, gate ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
+                        modifier = gatesEntranceModifier
                             .fillMaxWidth()
                             .clip(StatusCardShape)
                             .background(OrcaColors.CardSurface)
@@ -271,7 +343,6 @@ fun StatusAutomationsSheet(
                 )
             }
 
-            val agents = snapshot?.agents.orEmpty()
             if (snapshot == null && isLoading) {
                 item(key = "agents_loading") {
                     Text(
@@ -293,7 +364,11 @@ fun StatusAutomationsSheet(
                     items = agents,
                     key = { index, agent -> "agent_${index}_${agent.id}" }
                 ) { _, agent ->
-                    AgentStatusCard(agent = agent)
+                    AgentStatusCard(
+                        agent = agent,
+                        modifier = contentEntranceModifier,
+                        animationsEnabled = animationsEnabled
+                    )
                 }
             }
 
@@ -307,7 +382,6 @@ fun StatusAutomationsSheet(
                 )
             }
 
-            val automations = snapshot?.automations.orEmpty()
             if (snapshot != null && automations.isEmpty()) {
                 item(key = "automations_empty") {
                     Text(
@@ -325,7 +399,9 @@ fun StatusAutomationsSheet(
                         item = automation,
                         statusState = statusState,
                         onTrigger = onTriggerAutomation,
-                        interactionEnabled = !isBackgroundPreview
+                        interactionEnabled = !isBackgroundPreview,
+                        modifier = contentEntranceModifier,
+                        animationsEnabled = animationsEnabled
                     )
                 }
             }
@@ -357,13 +433,17 @@ fun StatusAutomationsSheet(
 }
 
 @Composable
-private fun AgentStatusCard(agent: RemoteAgentStatus) {
+private fun AgentStatusCard(
+    agent: RemoteAgentStatus,
+    modifier: Modifier,
+    animationsEnabled: Boolean
+) {
     val stateColor = agentStateColor(agent.state)
     val stateLabel = agentStateLabel(agent.state)
     val subtitle = agent.summary.ifBlank { agent.workspace }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(StatusCardShape)
             .background(OrcaColors.CardSurface)
@@ -388,20 +468,30 @@ private fun AgentStatusCard(agent: RemoteAgentStatus) {
                 modifier = Modifier.weight(1f)
             )
             Spacer(modifier = Modifier.width(6.dp))
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .clip(StatusPillShape)
-                    .background(stateColor.copy(alpha = 0.16f))
-                    .padding(horizontal = 7.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = stateLabel,
-                    color = stateColor,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
-                )
+            Crossfade(
+                targetState = AgentPillUiState(stateLabel, stateColor),
+                animationSpec = if (animationsEnabled) {
+                    tween(STATUS_LABEL_DURATION_MS)
+                } else {
+                    snap()
+                },
+                label = "agentStatePill"
+            ) { pill ->
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clip(StatusPillShape)
+                        .background(pill.color.copy(alpha = 0.16f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = pill.label,
+                        color = pill.color,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
             }
         }
         if (subtitle.isNotBlank()) {
@@ -422,7 +512,9 @@ private fun AutomationCard(
     item: RemoteAutomationItem,
     statusState: BridgeStatusUiState,
     onTrigger: (String) -> Unit,
-    interactionEnabled: Boolean
+    interactionEnabled: Boolean,
+    modifier: Modifier,
+    animationsEnabled: Boolean
 ) {
     val subtitle = listOf(item.schedule, item.lastStatus)
         .filter { it.isNotBlank() }
@@ -457,7 +549,7 @@ private fun AutomationCard(
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(StatusCardShape)
             .background(OrcaColors.CardSurface)
@@ -488,20 +580,34 @@ private fun AutomationCard(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .clip(StatusPillShape)
-                .background(pillBackground)
                 .wearPressClickable(
                     enabled = interactionEnabled && item.enabled && !isRunning,
                     onClick = { onTrigger(item.id) }
                 )
-                .padding(horizontal = 10.dp, vertical = 6.dp)
         ) {
-            Text(
-                text = label,
-                color = pillTextColor,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
-            )
+            Crossfade(
+                targetState = AutomationPillUiState(label, pillBackground, pillTextColor),
+                animationSpec = if (animationsEnabled) {
+                    tween(STATUS_LABEL_DURATION_MS)
+                } else {
+                    snap()
+                },
+                label = "automationRunPill"
+            ) { pill ->
+                Box(
+                    modifier = Modifier
+                        .background(pill.background)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = pill.label,
+                        color = pill.textColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
         }
     }
 }
