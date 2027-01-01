@@ -156,3 +156,77 @@ data class NtfyEvent(
     val priority: Int = 3,
     val actions: List<NtfyAction> = emptyList()
 )
+
+// --- Phase 2: bridge status, automations & OTA config sync ------------------
+
+@Immutable
+@Serializable
+data class RemoteAgentStatus(
+    val id: String = "",
+    val name: String = "",
+    val repo: String = "",
+    val workspace: String = "",
+    val state: String = "",
+    val summary: String = ""
+)
+
+@Immutable
+@Serializable
+data class RemoteAutomationItem(
+    val id: String = "",
+    val name: String = "",
+    val schedule: String = "",
+    val enabled: Boolean = true,
+    val lastStatus: String = ""
+)
+
+@Immutable
+@Serializable
+data class RemotePendingGate(
+    val id: String = "",
+    val title: String = "",
+    val runId: String = ""
+)
+
+@Immutable
+@Serializable
+data class BridgeStatusSnapshot(
+    val ok: Boolean = true,
+    val host: String = "",
+    val updatedAtMs: Long = 0L,
+    val agents: List<RemoteAgentStatus> = emptyList(),
+    val automations: List<RemoteAutomationItem> = emptyList(),
+    val pendingGates: List<RemotePendingGate> = emptyList()
+)
+
+@Immutable
+@Serializable
+data class BridgeClientConfigResponse(
+    val ok: Boolean = true,
+    val config: AppConfig? = null
+)
+
+@Serializable
+enum class SyncState {
+    IDLE,
+    LOADING,
+    SUCCESS,
+    ERROR
+}
+
+@Immutable
+@Serializable
+data class BridgeStatusUiState(
+    val syncState: SyncState = SyncState.IDLE,
+    val snapshot: BridgeStatusSnapshot? = null,
+    val errorMessage: String? = null,
+    val runningAutomationIds: Set<String> = emptySet(),
+    val lastTriggeredAutomationId: String? = null
+)
+
+@Immutable
+@Serializable
+data class ConfigSyncUiState(
+    val syncState: SyncState = SyncState.IDLE,
+    val message: String? = null
+)
