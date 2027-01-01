@@ -224,6 +224,15 @@ fun OrcaWearApp(
     onExitApp: () -> Unit
 ) {
     val layer = resolveSwipeLayer(state.pendingVoiceConfirmText, state.activeSheet)
+    var suppressNextLayerEntrance by remember { mutableStateOf(false) }
+    val animateForegroundLayer = remember(layer) {
+        layer != SwipeLayer.CHAT && !suppressNextLayerEntrance
+    }
+    LaunchedEffect(layer) {
+        // Consume the swipe marker after the new layer has chosen its initial
+        // entrance state. A remount caused by swipe-back therefore stays still.
+        suppressNextLayerEntrance = false
+    }
 
     // Fullscreen attachment image viewer, hoisted here so the Back button and
     // swipe-back dismiss the viewer before any per-layer navigation happens.
@@ -267,6 +276,10 @@ fun OrcaWearApp(
         key(layer) {
             val swipeState = rememberSwipeToDismissBoxState()
             val currentOnNavigateBack by rememberUpdatedState(onNavigateBack)
+            val foregroundEntranceModifier = rememberOverlayEntranceModifier(
+                animate = animateForegroundLayer && layer != SwipeLayer.VOICE_CONFIRM,
+                entranceKey = layer
+            )
 
             // State-driven dismissal instead of the SwipeToDismissBox(onDismissed = ...)
             // overload: that overload snapTo(Default)s BEFORE invoking the callback,
@@ -278,6 +291,7 @@ fun OrcaWearApp(
             // the callback runs at most once per completed swipe.
             LaunchedEffect(swipeState.currentValue) {
                 if (swipeState.currentValue == SwipeToDismissValue.Dismissed) {
+                    suppressNextLayerEntrance = true
                     currentOnNavigateBack()
                 }
             }
@@ -334,7 +348,8 @@ fun OrcaWearApp(
                                 onOpenGroupTargetPicker = onOpenGroupTargetPicker,
                                 onRetryMessage = onRetryMessage,
                                 onTriggerAction = onTriggerAction,
-                                onOpenImage = onOpenImage
+                                onOpenImage = onOpenImage,
+                                isBackgroundPreview = true
                             )
                         } else {
                             val pendingText = state.pendingVoiceConfirmText.orEmpty()
@@ -345,6 +360,7 @@ fun OrcaWearApp(
                                 recognizedText = pendingText,
                                 selectedGroupTarget = activeConfirmTarget,
                                 onCycleGroupTarget = onCyclePendingVoiceTarget,
+                                animateEntrance = animateForegroundLayer,
                                 onConfirm = onConfirmPendingVoice,
                                 onCancel = onCancelPendingVoice
                             )
@@ -361,18 +377,25 @@ fun OrcaWearApp(
                                 onOpenGroupTargetPicker = onOpenGroupTargetPicker,
                                 onRetryMessage = onRetryMessage,
                                 onTriggerAction = onTriggerAction,
-                                onOpenImage = onOpenImage
+                                onOpenImage = onOpenImage,
+                                isBackgroundPreview = true
                             )
                         } else {
-                            KeyboardInputSheet(
-                                bot = state.activeBot,
-                                initialSelectedMention = state.selectedGroupTarget,
-                                onSelectGroupTarget = onSyncGroupTarget,
-                                onQuickReply = onQuickReply,
-                                onOpenSystemKeyboard = onLaunchSystemKeyboard,
-                                onOpenVoiceWithMention = onLaunchVoice,
-                                onDismiss = onDismissSheet
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(foregroundEntranceModifier)
+                            ) {
+                                KeyboardInputSheet(
+                                    bot = state.activeBot,
+                                    initialSelectedMention = state.selectedGroupTarget,
+                                    onSelectGroupTarget = onSyncGroupTarget,
+                                    onQuickReply = onQuickReply,
+                                    onOpenSystemKeyboard = onLaunchSystemKeyboard,
+                                    onOpenVoiceWithMention = onLaunchVoice,
+                                    onDismiss = onDismissSheet
+                                )
+                            }
                         }
                     }
 
@@ -386,15 +409,22 @@ fun OrcaWearApp(
                                 onOpenGroupTargetPicker = onOpenGroupTargetPicker,
                                 onRetryMessage = onRetryMessage,
                                 onTriggerAction = onTriggerAction,
-                                onOpenImage = onOpenImage
+                                onOpenImage = onOpenImage,
+                                isBackgroundPreview = true
                             )
                         } else {
-                            GroupMemberPickerSheet(
-                                bot = state.activeBot,
-                                selectedTarget = state.selectedGroupTarget,
-                                onSelectTarget = onSelectGroupTarget,
-                                onDismiss = onDismissSheet
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(foregroundEntranceModifier)
+                            ) {
+                                GroupMemberPickerSheet(
+                                    bot = state.activeBot,
+                                    selectedTarget = state.selectedGroupTarget,
+                                    onSelectTarget = onSelectGroupTarget,
+                                    onDismiss = onDismissSheet
+                                )
+                            }
                         }
                     }
 
@@ -406,25 +436,31 @@ fun OrcaWearApp(
                                     .background(OrcaColors.PureBlack)
                             )
                         } else {
-                            BotSwitcherSheet(
-                                bots = state.config.bots,
-                                activeBot = state.activeBot,
-                                messageCounts = state.messageCounts,
-                                unreadCountsByBot = state.unreadCountsByBot,
-                                voiceAutoSend = state.voiceAutoSend,
-                                backgroundNotifyMode = state.backgroundNotifyMode,
-                                voiceLanguage = state.voiceLanguage,
-                                avatarVersion = state.avatarVersion,
-                                configSync = state.configSync,
-                                onSelectBot = onSelectBot,
-                                onToggleVoiceAutoSend = onToggleVoiceAutoSend,
-                                onCycleBackgroundNotifyMode = onCycleBackgroundNotifyMode,
-                                onCycleVoiceLanguage = onCycleVoiceLanguage,
-                                onClearActiveChat = onClearActiveChat,
-                                onDismiss = onDismissSheet,
-                                onOpenStatusAutomations = onOpenStatusAutomations,
-                                onSyncConfig = onSyncConfig
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(foregroundEntranceModifier)
+                            ) {
+                                BotSwitcherSheet(
+                                    bots = state.config.bots,
+                                    activeBot = state.activeBot,
+                                    messageCounts = state.messageCounts,
+                                    unreadCountsByBot = state.unreadCountsByBot,
+                                    voiceAutoSend = state.voiceAutoSend,
+                                    backgroundNotifyMode = state.backgroundNotifyMode,
+                                    voiceLanguage = state.voiceLanguage,
+                                    avatarVersion = state.avatarVersion,
+                                    configSync = state.configSync,
+                                    onSelectBot = onSelectBot,
+                                    onToggleVoiceAutoSend = onToggleVoiceAutoSend,
+                                    onCycleBackgroundNotifyMode = onCycleBackgroundNotifyMode,
+                                    onCycleVoiceLanguage = onCycleVoiceLanguage,
+                                    onClearActiveChat = onClearActiveChat,
+                                    onDismiss = onDismissSheet,
+                                    onOpenStatusAutomations = onOpenStatusAutomations,
+                                    onSyncConfig = onSyncConfig
+                                )
+                            }
                         }
                     }
 
@@ -451,13 +487,19 @@ fun OrcaWearApp(
                                 isBackgroundPreview = true
                             )
                         } else {
-                            StatusAutomationsSheet(
-                                bot = state.activeBot,
-                                statusState = state.bridgeStatus,
-                                onRefresh = onRefreshBridgeStatus,
-                                onTriggerAutomation = onTriggerAutomation,
-                                onDismiss = onDismissSheet
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(foregroundEntranceModifier)
+                            ) {
+                                StatusAutomationsSheet(
+                                    bot = state.activeBot,
+                                    statusState = state.bridgeStatus,
+                                    onRefresh = onRefreshBridgeStatus,
+                                    onTriggerAutomation = onTriggerAutomation,
+                                    onDismiss = onDismissSheet
+                                )
+                            }
                         }
                     }
                 }
@@ -488,7 +530,8 @@ private fun ChatThreadScreen(
     onOpenGroupTargetPicker: () -> Unit,
     onRetryMessage: (String) -> Unit,
     onTriggerAction: (String, ChatAction) -> Unit,
-    onOpenImage: (String, String?) -> Unit
+    onOpenImage: (String, String?) -> Unit,
+    isBackgroundPreview: Boolean = false
 ) {
     val showThinking = state.isSending || state.isAwaitingReply
     val showGroupTargetChip = state.activeBot.isGroup && state.selectedGroupTarget != null
@@ -523,9 +566,15 @@ private fun ChatThreadScreen(
     // Lag the thinking-indicator removal so its exit animation can play; the single
     // Animatable drives both entrance (0->1) and exit (1->0) via graphicsLayer.
     var thinkingVisible by remember { mutableStateOf(showThinking) }
-    val thinkingAnimation = remember { Animatable(if (showThinking) 0f else 1f) }
-    LaunchedEffect(showThinking, animationsEnabled) {
-        if (showThinking) {
+    val thinkingAnimation = remember(isBackgroundPreview) {
+        Animatable(if (showThinking && !isBackgroundPreview) 0f else 1f)
+    }
+    LaunchedEffect(showThinking, animationsEnabled, isBackgroundPreview) {
+        if (isBackgroundPreview) {
+            // A swipe-reveal preview is already in its final visual state.
+            thinkingAnimation.snapTo(if (showThinking) 1f else 0f)
+            thinkingVisible = showThinking
+        } else if (showThinking) {
             if (animationsEnabled) {
                 thinkingAnimation.snapTo(0f)
                 thinkingVisible = true
@@ -544,8 +593,8 @@ private fun ChatThreadScreen(
         }
     }
 
-    LaunchedEffect(hasOverlay, showFeed) {
-        if (!hasOverlay && showFeed) {
+    LaunchedEffect(hasOverlay, showFeed, isBackgroundPreview) {
+        if (!isBackgroundPreview && !hasOverlay && showFeed) {
             runCatching { focusRequester.requestFocus() }
         }
     }
@@ -555,7 +604,8 @@ private fun ChatThreadScreen(
     // the list state already starts at the bottom index above — running it would
     // animate from the top on every remount.
     var isInitialScrollPass by remember { mutableStateOf(true) }
-    LaunchedEffect(state.activeBotId, state.messages.size, showThinking) {
+    LaunchedEffect(state.activeBotId, state.messages.size, showThinking, isBackgroundPreview) {
+        if (isBackgroundPreview) return@LaunchedEffect
         val totalItems = state.messages.size + (if (showThinking) 1 else 0)
         if (isInitialScrollPass) {
             isInitialScrollPass = false
@@ -587,6 +637,7 @@ private fun ChatThreadScreen(
                 EmptyBotThreadState(
                     bot = state.activeBot,
                     avatarVersion = state.avatarVersion,
+                    animateEntrance = !isBackgroundPreview,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(
@@ -610,9 +661,15 @@ private fun ChatThreadScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxSize()
-                        .rotaryScrollable(
-                            behavior = RotaryScrollableDefaults.behavior(scrollableState = listState),
-                            focusRequester = focusRequester
+                        .then(
+                            if (isBackgroundPreview) {
+                                Modifier
+                            } else {
+                                Modifier.rotaryScrollable(
+                                    behavior = RotaryScrollableDefaults.behavior(scrollableState = listState),
+                                    focusRequester = focusRequester
+                                )
+                            }
                         )
                 ) {
                     items(items = state.messages, key = { it.id }) { message ->
@@ -624,12 +681,15 @@ private fun ChatThreadScreen(
                         // via LaunchedEffect), so it animates from 0f immediately —
                         // including message #1 in an empty thread. Recycled items are
                         // already known, so scrolling never replays the entrance.
-                        val animateEntrance = remember(message.id) { message.id !in knownMessageIds }
+                        val animateEntrance = remember(message.id, isBackgroundPreview) {
+                            !isBackgroundPreview && message.id !in knownMessageIds
+                        }
                         if (message.sender == MessageSender.USER) {
                             UserBubble(
                                 message = message,
                                 animateEntrance = animateEntrance,
-                                onRetryMessage = onRetryMessage
+                                onRetryMessage = onRetryMessage,
+                                isBackgroundPreview = isBackgroundPreview
                             )
                         } else {
                             BotBubble(
@@ -640,7 +700,8 @@ private fun ChatThreadScreen(
                                 ntfyBaseUrl = state.config.ntfyBaseUrl,
                                 ntfyToken = state.config.ntfyToken,
                                 onOpenImage = onOpenImage,
-                                onTriggerAction = onTriggerAction
+                                onTriggerAction = onTriggerAction,
+                                isBackgroundPreview = isBackgroundPreview
                             )
                         }
                     }
@@ -652,7 +713,7 @@ private fun ChatThreadScreen(
                                 avatarVersion = state.avatarVersion,
                                 // Infinite pulse only while the app is truly in the
                                 // foreground and reduced motion is off.
-                                pulseEnabled = animationsEnabled && state.isAppInForeground,
+                                pulseEnabled = animationsEnabled && state.isAppInForeground && !isBackgroundPreview,
                                 entranceAnimation = thinkingAnimation
                             )
                         }
@@ -674,7 +735,8 @@ private fun ChatThreadScreen(
                     avatarVersion = state.avatarVersion,
                     ntfyState = state.ntfyState,
                     hasUnreadOthers = state.hasUnreadOtherBots,
-                    isAppInForeground = state.isAppInForeground,
+                    isAppInForeground = state.isAppInForeground && !isBackgroundPreview,
+                    isBackgroundPreview = isBackgroundPreview,
                     onClick = onOpenBotSwitcher
                 )
             }
@@ -698,7 +760,8 @@ private fun ChatThreadScreen(
                     selectedGroupTarget = if (showGroupTargetChip) state.selectedGroupTarget else null,
                     onOpenGroupTargetPicker = onOpenGroupTargetPicker,
                     onLaunchVoice = onLaunchVoice,
-                    onOpenKeyboardSheet = onOpenKeyboardSheet
+                    onOpenKeyboardSheet = onOpenKeyboardSheet,
+                    isBackgroundPreview = isBackgroundPreview
                 )
             }
         }
@@ -712,9 +775,10 @@ private fun BotSwitcherPill(
     ntfyState: NtfyConnectionState,
     hasUnreadOthers: Boolean,
     isAppInForeground: Boolean,
+    isBackgroundPreview: Boolean = false,
     onClick: () -> Unit
 ) {
-    val animationsEnabled = rememberAnimationsEnabled()
+    val animationsEnabled = rememberAnimationsEnabled() && !isBackgroundPreview
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -776,12 +840,21 @@ private fun BotSwitcherPill(
         }
         NtfyStatusDot(
             ntfyState = ntfyState,
-            pulseEnabled = animationsEnabled && isAppInForeground
+            pulseEnabled = animationsEnabled && isAppInForeground,
+            animationsEnabled = animationsEnabled
         )
         AnimatedVisibility(
             visible = hasUnreadOthers,
-            enter = fadeIn(tween(160)) + scaleIn(tween(160)),
-            exit = fadeOut(tween(120)) + scaleOut(tween(120)),
+            enter = if (animationsEnabled) {
+                fadeIn(tween(160)) + scaleIn(tween(160))
+            } else {
+                EnterTransition.None
+            },
+            exit = if (animationsEnabled) {
+                fadeOut(tween(120)) + scaleOut(tween(120))
+            } else {
+                ExitTransition.None
+            },
             label = "unreadDot"
         ) {
             Box(
@@ -810,12 +883,13 @@ private fun BotSwitcherPill(
 @Composable
 private fun NtfyStatusDot(
     ntfyState: NtfyConnectionState,
-    pulseEnabled: Boolean
+    pulseEnabled: Boolean,
+    animationsEnabled: Boolean = rememberAnimationsEnabled()
 ) {
     AnimatedVisibility(
         visible = ntfyState != NtfyConnectionState.DISABLED,
-        enter = fadeIn(tween(160)),
-        exit = fadeOut(tween(160)),
+        enter = if (animationsEnabled) fadeIn(tween(160)) else EnterTransition.None,
+        exit = if (animationsEnabled) fadeOut(tween(160)) else ExitTransition.None,
         label = "ntfyStatusDot"
     ) {
         val color = when (ntfyState) {
@@ -857,12 +931,17 @@ private fun NtfyStatusDot(
 private fun EmptyBotThreadState(
     bot: BotConfig,
     avatarVersion: Int,
+    animateEntrance: Boolean = true,
     modifier: Modifier = Modifier
 ) {
+    val entranceModifier = rememberFadeEntranceModifier(
+        key = bot.id,
+        animate = animateEntrance
+    )
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
-        modifier = modifier
+        modifier = modifier.then(entranceModifier)
     ) {
         BotAvatar(
             bot = bot,
@@ -905,9 +984,14 @@ private fun EmptyBotThreadState(
 private fun UserBubble(
     message: ChatMessage,
     animateEntrance: Boolean,
-    onRetryMessage: (String) -> Unit
+    onRetryMessage: (String) -> Unit,
+    isBackgroundPreview: Boolean = false
 ) {
     val entranceModifier = rememberEntranceModifier(animateEntrance)
+    val statusFadeModifier = rememberFadeEntranceModifier(
+        key = message.status to message.errorReason,
+        animate = !isBackgroundPreview
+    )
     val isFailed = message.status == SendStatus.FAILED
     val borderColor = if (isFailed) OrcaColors.ErrorRed.copy(alpha = 0.75f) else OrcaColors.SubtleBorder
 
@@ -943,7 +1027,8 @@ private fun UserBubble(
                     Text(
                         text = "Mengirim…",
                         color = OrcaColors.TextSecondary,
-                        fontSize = 9.sp
+                        fontSize = 9.sp,
+                        modifier = statusFadeModifier
                     )
                 }
 
@@ -951,7 +1036,8 @@ private fun UserBubble(
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = statusFadeModifier
                     ) {
                         Icon(
                             painter = painterResource(id = R.drawable.ic_refresh),
@@ -987,9 +1073,11 @@ private fun BotBubble(
     ntfyBaseUrl: String,
     ntfyToken: String,
     onOpenImage: (String, String?) -> Unit,
-    onTriggerAction: (String, ChatAction) -> Unit
+    onTriggerAction: (String, ChatAction) -> Unit,
+    isBackgroundPreview: Boolean = false
 ) {
     val entranceModifier = rememberEntranceModifier(animateEntrance)
+    val contentAnimationsEnabled = rememberAnimationsEnabled() && !isBackgroundPreview
     val groupSpeaker = if (bot.isGroup) message.senderName?.trim()?.ifBlank { null } else null
     val accent = remember(bot.accentHex, bot.members, groupSpeaker) {
         if (groupSpeaker != null) {
@@ -1109,47 +1197,54 @@ private fun BotBubble(
 
             if (message.actions.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(6.dp))
-                if (message.resolvedActionId == null) {
-                    // Unresolved: tappable pure-black AMOLED pills, stacked so they
-                    // always fit the bubble width (bubble caps at 176.dp, padding
-                    // keeps the pills under 168.dp).
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 11.dp, end = 11.dp, bottom = 9.dp)
-                    ) {
-                        message.actions.forEach { action ->
-                            MessageActionPill(
-                                action = action,
-                                onClick = { onTriggerAction(message.id, action) }
+                GpuStateCrossfade(
+                    targetState = message.resolvedActionId,
+                    modifier = Modifier.fillMaxWidth(),
+                    animationsEnabled = contentAnimationsEnabled,
+                    label = "messageActionResolution"
+                ) { resolvedActionId ->
+                    if (resolvedActionId == null) {
+                        // Unresolved: tappable pure-black AMOLED pills, stacked so they
+                        // always fit the bubble width (bubble caps at 176.dp, padding
+                        // keeps the pills under 168.dp).
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 11.dp, end = 11.dp, bottom = 9.dp)
+                        ) {
+                            message.actions.forEach { action ->
+                                MessageActionPill(
+                                    action = action,
+                                    onClick = { onTriggerAction(message.id, action) }
+                                )
+                            }
+                        }
+                    } else {
+                        // Resolved: crisp non-interactive confirmation of the chosen action.
+                        val resolvedLabel = message.actions
+                            .firstOrNull { it.id == resolvedActionId }
+                            ?.label
+                            ?: resolvedActionId
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 11.dp, end = 11.dp, bottom = 9.dp)
+                                .clip(ActionPillShape)
+                                .background(OrcaColors.CardSurface)
+                                .border(1.dp, OrcaColors.SubtleBorder, ActionPillShape)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "✓ $resolvedLabel",
+                                color = OrcaColors.TextMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                    }
-                } else {
-                    // Resolved: crisp non-interactive confirmation of the chosen action.
-                    val resolvedLabel = message.actions
-                        .firstOrNull { it.id == message.resolvedActionId }
-                        ?.label
-                        ?: message.resolvedActionId.orEmpty()
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 11.dp, end = 11.dp, bottom = 9.dp)
-                            .clip(ActionPillShape)
-                            .background(OrcaColors.CardSurface)
-                            .border(1.dp, OrcaColors.SubtleBorder, ActionPillShape)
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = "✓ $resolvedLabel",
-                            color = OrcaColors.TextMuted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
                 }
             }
@@ -1316,7 +1411,8 @@ private fun GroupTargetChip(
     bot: BotConfig,
     targetToken: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    animationsEnabled: Boolean = rememberAnimationsEnabled()
 ) {
     val isAll = targetToken.equals("@all", ignoreCase = true)
     val accent = remember(bot.members, targetToken, isAll) {
@@ -1326,7 +1422,6 @@ private fun GroupTargetChip(
             resolveMemberAccentColor(bot, targetToken.removePrefix("@"))
         }
     }
-    val label = remember(targetToken) { formatGroupTargetChipLabel(targetToken) }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1337,21 +1432,41 @@ private fun GroupTargetChip(
             .wearPressClickable(onClick = onClick)
             .padding(start = 8.dp, end = 7.dp, top = 3.dp, bottom = 3.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(5.dp)
-                .clip(CircleShape)
-                .background(accent)
-        )
-        Text(
-            text = label,
-            color = if (isAll) OrcaColors.TextPrimary else accent,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 96.dp)
-        )
+        GpuStateCrossfade(
+            targetState = targetToken,
+            animationsEnabled = animationsEnabled,
+            label = "groupTargetChipContent"
+        ) { token ->
+            val tokenIsAll = token.equals("@all", ignoreCase = true)
+            val tokenAccent = remember(bot.members, token, tokenIsAll) {
+                if (tokenIsAll) {
+                    OrcaColors.PrimaryWhite
+                } else {
+                    resolveMemberAccentColor(bot, token.removePrefix("@"))
+                }
+            }
+            val tokenLabel = remember(token) { formatGroupTargetChipLabel(token) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(tokenAccent)
+                )
+                Text(
+                    text = tokenLabel,
+                    color = if (tokenIsAll) OrcaColors.TextPrimary else tokenAccent,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 96.dp)
+                )
+            }
+        }
         Icon(
             painter = painterResource(id = R.drawable.ic_chevron_down),
             contentDescription = "Pilih target grup",
@@ -1486,15 +1601,19 @@ private fun GroupMemberPickerSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (isSelected) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_check),
-                            contentDescription = "Terpilih",
-                            tint = accent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    val checkVisibilityModifier = rememberScaleFadeVisibilityModifier(
+                        visible = isSelected,
+                        visibilityKey = option.token
+                    )
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_check),
+                        contentDescription = if (isSelected) "Terpilih" else null,
+                        tint = accent,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .then(checkVisibilityModifier)
+                    )
                 }
             }
 
@@ -1527,18 +1646,49 @@ private fun BottomVoiceActionDock(
     selectedGroupTarget: String?,
     onOpenGroupTargetPicker: () -> Unit,
     onLaunchVoice: () -> Unit,
-    onOpenKeyboardSheet: () -> Unit
+    onOpenKeyboardSheet: () -> Unit,
+    isBackgroundPreview: Boolean = false
 ) {
+    val animationsEnabled = rememberAnimationsEnabled() && !isBackgroundPreview
+    var lastGroupTarget by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(selectedGroupTarget) {
+        if (selectedGroupTarget != null) {
+            lastGroupTarget = selectedGroupTarget
+        }
+    }
+    val chipTarget = selectedGroupTarget ?: lastGroupTarget
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        if (selectedGroupTarget != null) {
-            GroupTargetChip(
-                bot = activeBot,
-                targetToken = selectedGroupTarget,
-                onClick = onOpenGroupTargetPicker
-            )
+        AnimatedVisibility(
+            visible = activeBot.isGroup && selectedGroupTarget != null,
+            modifier = if (activeBot.isGroup) Modifier.height(24.dp) else Modifier,
+            enter = if (animationsEnabled) {
+                fadeIn(tween(160)) + scaleIn(tween(160))
+            } else {
+                EnterTransition.None
+            },
+            exit = if (animationsEnabled) {
+                fadeOut(tween(120)) + scaleOut(tween(120))
+            } else {
+                ExitTransition.None
+            },
+            label = "groupTargetChip"
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.height(24.dp)
+            ) {
+                if (chipTarget != null) {
+                    GroupTargetChip(
+                        bot = activeBot,
+                        targetToken = chipTarget,
+                        onClick = onOpenGroupTargetPicker,
+                        animationsEnabled = animationsEnabled
+                    )
+                }
+            }
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1598,13 +1748,16 @@ private fun VoiceConfirmOverlay(
     recognizedText: String,
     selectedGroupTarget: String?,
     onCycleGroupTarget: () -> Unit,
+    animateEntrance: Boolean = true,
     onConfirm: () -> Unit,
     onCancel: () -> Unit
 ) {
     val animationsEnabled = rememberAnimationsEnabled()
-    val entrance = remember { Animatable(if (animationsEnabled) 0f else 1f) }
-    LaunchedEffect(animationsEnabled) {
-        if (animationsEnabled) {
+    val entrance = remember(animateEntrance) {
+        Animatable(if (animateEntrance && animationsEnabled) 0f else 1f)
+    }
+    LaunchedEffect(animateEntrance, animationsEnabled) {
+        if (animateEntrance && animationsEnabled) {
             entrance.animateTo(1f, tween(durationMillis = 180))
         } else {
             entrance.snapTo(1f)
