@@ -1,6 +1,11 @@
 package dev.kueno.orcawear.ui
 
 import android.provider.Settings
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -8,6 +13,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -26,6 +33,12 @@ const val WEAR_PRESSED_SCALE = 0.94f
 
 /** Duration of the GPU-only bubble/overlay entrance animation. */
 const val ENTRANCE_DURATION_MS = 220
+
+/** Short, quiet entrance for a foreground sheet or overlay. */
+const val OVERLAY_ENTRANCE_DURATION_MS = 200
+
+/** Short fade for small state labels and confirmation content. */
+const val FADE_ENTRANCE_DURATION_MS = 160
 
 /**
  * Remembers whether decorative animations should run, respecting Android's
@@ -64,7 +77,7 @@ fun Modifier.wearPressScale(
 ): Modifier {
     val animationsEnabled = rememberAnimationsEnabled()
     val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scale = animateFloatAsState(
         targetValue = if (enabled && isPressed) pressedScale else 1f,
         animationSpec = if (animationsEnabled) {
             spring(stiffness = Spring.StiffnessMediumLow)
@@ -73,11 +86,11 @@ fun Modifier.wearPressScale(
         },
         label = "wearPressScale"
     )
-    // The delegated state is read inside the graphicsLayer lambda (draw phase),
-    // so per-frame animation values never invalidate composition.
+    // Keep the State object and read .value only in the draw phase. Delegating
+    // with `by` here would read it during composition on every animation frame.
     return graphicsLayer {
-        scaleX = scale
-        scaleY = scale
+        scaleX = scale.value
+        scaleY = scale.value
     }
 }
 
@@ -140,4 +153,137 @@ fun rememberEntranceModifier(
         alpha = progress.value
         translationY = (1f - progress.value) * 14.dp.toPx()
     }
+}
+
+/**
+ * Quiet GPU-only entrance for a foreground overlay or sheet. The key lets a
+ * remounted layer start a fresh entrance without restarting when unrelated
+ * state changes recompose its parent. Reduced motion and background previews
+ * snap directly to the final state.
+ */
+@Composable
+fun rememberOverlayEntranceModifier(
+    animate: Boolean,
+    entranceKey: Any? = null,
+    animationsEnabled: Boolean = rememberAnimationsEnabled(),
+    durationMillis: Int = OVERLAY_ENTRANCE_DURATION_MS
+): Modifier {
+    val progress = remember(entranceKey, animate) {
+        Animatable(if (animate && animationsEnabled) 0f else 1f)
+    }
+    LaunchedEffect(entranceKey, animate, animationsEnabled, durationMillis) {
+        if (animate && animationsEnabled) {
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = durationMillis,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        } else {
+            progress.snapTo(1f)
+        }
+    }
+    return Modifier.graphicsLayer {
+        alpha = progress.value
+        translationY = (1f - progress.value) * 8.dp.toPx()
+    }
+}
+
+/** A one-shot, keyed alpha fade whose animation state is read only in draw. */
+@Composable
+fun rememberFadeEntranceModifier(
+    key: Any?,
+    animate: Boolean = true,
+    animationsEnabled: Boolean = rememberAnimationsEnabled(),
+    durationMillis: Int = FADE_ENTRANCE_DURATION_MS
+): Modifier {
+    val progress = remember(key, animate) {
+        Animatable(if (animate && animationsEnabled) 0f else 1f)
+    }
+    LaunchedEffect(key, animate, animationsEnabled, durationMillis) {
+        if (animate && animationsEnabled) {
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = durationMillis,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        } else {
+            progress.snapTo(1f)
+        }
+    }
+    return Modifier.graphicsLayer { alpha = progress.value }
+}
+
+/**
+ * GPU-only scale/fade visibility for a small icon that keeps its layout space.
+ * Unlike an entrance-only helper, this also animates back to zero on deselect.
+ */
+@Composable
+fun rememberScaleFadeVisibilityModifier(
+    visible: Boolean,
+    visibilityKey: Any? = null,
+    animationsEnabled: Boolean = rememberAnimationsEnabled(),
+    durationMillis: Int = FADE_ENTRANCE_DURATION_MS
+): Modifier {
+    val progress = remember(visibilityKey) {
+        Animatable(if (visible && !animationsEnabled) 1f else 0f)
+    }
+    LaunchedEffect(visibilityKey, visible, animationsEnabled, durationMillis) {
+        val target = if (visible) 1f else 0f
+        if (animationsEnabled) {
+            progress.animateTo(
+                targetValue = target,
+                animationSpec = tween(
+                    durationMillis = durationMillis,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        } else {
+            progress.snapTo(target)
+        }
+    }
+    return Modifier.graphicsLayer {
+        alpha = progress.value
+        val scale = 0.8f + 0.2f * progress.value
+        scaleX = scale
+        scaleY = scale
+    }
+}
+
+/**
+ * Fade/crossfade between small pieces of state without animating layout size.
+ * The size transform snaps immediately; only the compositor alpha transitions.
+ */
+@Composable
+fun <T> GpuStateCrossfade(
+    targetState: T,
+    modifier: Modifier = Modifier,
+    animationsEnabled: Boolean = rememberAnimationsEnabled(),
+    label: String,
+    content: @Composable (T) -> Unit
+) {
+    AnimatedContent(
+        targetState = targetState,
+        modifier = modifier,
+        transitionSpec = {
+            ContentTransform(
+                targetContentEnter = if (animationsEnabled) {
+                    fadeIn(tween(durationMillis = FADE_ENTRANCE_DURATION_MS))
+                } else {
+                    EnterTransition.None
+                },
+                initialContentExit = if (animationsEnabled) {
+                    fadeOut(tween(durationMillis = 120))
+                } else {
+                    ExitTransition.None
+                },
+                sizeTransform = SizeTransform(clip = false) { _, _ -> snap() }
+            )
+        },
+        label = label,
+        content = { state -> content(state) }
+    )
 }

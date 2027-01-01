@@ -16,12 +16,18 @@ import dev.kueno.orcawear.model.ConfigSyncUiState
 import dev.kueno.orcawear.model.VoiceLanguage
 import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.network.NtfyConnectionState
+import dev.kueno.orcawear.tile.TileResourcesVersion
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 enum class ActiveSheet {
     NONE,
@@ -85,6 +91,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private val _localState = MutableStateFlow(LocalUiState())
+    private val avatarFingerprintMutex = Mutex()
+    private var avatarDirFingerprint: String? = null
 
     val uiState: StateFlow<ChatUiState> = combine(repository.state, _localState) { repo, local ->
         val activeBot = repo.config.bots.firstOrNull { it.id == repo.activeBotId }
@@ -142,7 +150,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         // file lastModified on Dispatchers.IO, so clearing here only forced
         // redundant re-decodes on every onStart.
         repository.reloadConfig()
-        _localState.update { it.copy(avatarVersion = it.avatarVersion + 1) }
+        viewModelScope.launch {
+            // Serialize foreground reloads so an older directory scan cannot
+            // overwrite a newer fingerprint or bump the version out of order.
+            avatarFingerprintMutex.withLock {
+                val fingerprint = withContext(Dispatchers.IO) {
+                    TileResourcesVersion.avatarDirFingerprint(
+                        AvatarRepository.avatarsDir(getApplication<Application>())
+                    )
+                }
+                val previous = avatarDirFingerprint
+                avatarDirFingerprint = fingerprint
+                // The first scan establishes the baseline; BotAvatar's initial
+                // IO load already sees those files. Later scans bump only when
+                // a name, mtime, or length actually changed.
+                if (previous != null && previous != fingerprint) {
+                    _localState.update { it.copy(avatarVersion = it.avatarVersion + 1) }
+                }
+            }
+        }
     }
 
     fun selectBot(botId: String, closeSheet: Boolean = true) {
