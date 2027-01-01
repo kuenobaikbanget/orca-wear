@@ -100,7 +100,16 @@ class MainActivity : ComponentActivity() {
                     onLaunchSystemKeyboard = ::launchSystemKeyboard,
                     onOpenBotSwitcher = { viewModel.openSheet(ActiveSheet.BOT_SWITCHER) },
                     onOpenKeyboardSheet = { viewModel.openSheet(ActiveSheet.KEYBOARD_INPUT) },
-                    onDismissSheet = viewModel::dismissSheet,
+                    onOpenStatusAutomations = { viewModel.openSheet(ActiveSheet.STATUS_AUTOMATIONS) },
+                    onRefreshBridgeStatus = viewModel::refreshBridgeStatus,
+                    onTriggerAutomation = viewModel::triggerAutomation,
+                    onSyncConfig = viewModel::syncConfigFromBridge,
+                    // Leaving any sheet also clears the transient OTA config-sync
+                    // feedback so a stale SUCCESS/ERROR banner never lingers.
+                    onDismissSheet = {
+                        viewModel.dismissSheet()
+                        viewModel.clearConfigSyncFeedback()
+                    },
                     onSelectBot = { botId -> viewModel.selectBot(botId) },
                     onQuickReply = { text -> viewModel.sendMessage(text = text, via = "keyboard") },
                     onRetryMessage = viewModel::retryMessage,

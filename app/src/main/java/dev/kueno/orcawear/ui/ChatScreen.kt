@@ -86,12 +86,14 @@ internal enum class SwipeLayer {
     CHAT,
     VOICE_CONFIRM,
     KEYBOARD,
+    STATUS_AUTOMATIONS,
     BOT_SWITCHER
 }
 
 /**
  * Pure layer resolution for [OrcaWearApp], extracted so the priority order
- * (voice confirm > keyboard > bot switcher > chat) is unit-testable.
+ * (voice confirm > keyboard > status/automations > bot switcher > chat) is
+ * unit-testable.
  */
 internal fun resolveSwipeLayer(
     pendingVoiceConfirmText: String?,
@@ -99,6 +101,7 @@ internal fun resolveSwipeLayer(
 ): SwipeLayer = when {
     pendingVoiceConfirmText != null -> SwipeLayer.VOICE_CONFIRM
     activeSheet == ActiveSheet.KEYBOARD_INPUT -> SwipeLayer.KEYBOARD
+    activeSheet == ActiveSheet.STATUS_AUTOMATIONS -> SwipeLayer.STATUS_AUTOMATIONS
     activeSheet == ActiveSheet.BOT_SWITCHER -> SwipeLayer.BOT_SWITCHER
     else -> SwipeLayer.CHAT
 }
@@ -156,6 +159,10 @@ fun OrcaWearApp(
     onLaunchSystemKeyboard: () -> Unit,
     onOpenBotSwitcher: () -> Unit,
     onOpenKeyboardSheet: () -> Unit,
+    onOpenStatusAutomations: () -> Unit,
+    onRefreshBridgeStatus: () -> Unit,
+    onTriggerAutomation: (String) -> Unit,
+    onSyncConfig: () -> Unit,
     onDismissSheet: () -> Unit,
     onSelectBot: (String) -> Unit,
     onQuickReply: (String) -> Unit,
@@ -194,6 +201,7 @@ fun OrcaWearApp(
                 SwipeLayer.CHAT -> onOpenBotSwitcher()
                 SwipeLayer.VOICE_CONFIRM -> onCancelPendingVoice()
                 SwipeLayer.KEYBOARD -> onDismissSheet()
+                SwipeLayer.STATUS_AUTOMATIONS -> onOpenBotSwitcher()
                 SwipeLayer.BOT_SWITCHER -> onExitApp()
             }
         }
@@ -245,6 +253,7 @@ fun OrcaWearApp(
                                 backgroundNotifyMode = state.backgroundNotifyMode,
                                 voiceLanguage = state.voiceLanguage,
                                 avatarVersion = state.avatarVersion,
+                                configSync = state.configSync,
                                 onSelectBot = {},
                                 onToggleVoiceAutoSend = {},
                                 onCycleBackgroundNotifyMode = {},
@@ -325,11 +334,47 @@ fun OrcaWearApp(
                                 backgroundNotifyMode = state.backgroundNotifyMode,
                                 voiceLanguage = state.voiceLanguage,
                                 avatarVersion = state.avatarVersion,
+                                configSync = state.configSync,
                                 onSelectBot = onSelectBot,
                                 onToggleVoiceAutoSend = onToggleVoiceAutoSend,
                                 onCycleBackgroundNotifyMode = onCycleBackgroundNotifyMode,
                                 onCycleVoiceLanguage = onCycleVoiceLanguage,
                                 onClearActiveChat = onClearActiveChat,
+                                onDismiss = onDismissSheet,
+                                onOpenStatusAutomations = onOpenStatusAutomations,
+                                onSyncConfig = onSyncConfig
+                            )
+                        }
+                    }
+
+                    SwipeLayer.STATUS_AUTOMATIONS -> {
+                        if (isBackground) {
+                            // Swipe-back from this sheet lands on the bot switcher,
+                            // so reveal exactly that screen as the background.
+                            BotSwitcherSheet(
+                                bots = state.config.bots,
+                                activeBot = state.activeBot,
+                                messageCounts = state.messageCounts,
+                                unreadCountsByBot = state.unreadCountsByBot,
+                                voiceAutoSend = state.voiceAutoSend,
+                                backgroundNotifyMode = state.backgroundNotifyMode,
+                                voiceLanguage = state.voiceLanguage,
+                                avatarVersion = state.avatarVersion,
+                                configSync = state.configSync,
+                                onSelectBot = {},
+                                onToggleVoiceAutoSend = {},
+                                onCycleBackgroundNotifyMode = {},
+                                onCycleVoiceLanguage = {},
+                                onClearActiveChat = {},
+                                onDismiss = {},
+                                isBackgroundPreview = true
+                            )
+                        } else {
+                            StatusAutomationsSheet(
+                                bot = state.activeBot,
+                                statusState = state.bridgeStatus,
+                                onRefresh = onRefreshBridgeStatus,
+                                onTriggerAutomation = onTriggerAutomation,
                                 onDismiss = onDismissSheet
                             )
                         }

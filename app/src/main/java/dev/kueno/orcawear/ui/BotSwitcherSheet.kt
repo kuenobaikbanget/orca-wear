@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +55,8 @@ import androidx.wear.compose.material.ToggleChip
 import androidx.wear.compose.material.ToggleChipDefaults
 import dev.kueno.orcawear.model.BackgroundNotifyMode
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.ConfigSyncUiState
+import dev.kueno.orcawear.model.SyncState
 import dev.kueno.orcawear.model.VoiceLanguage
 import dev.kueno.orcawear.ui.theme.OrcaColors
 import dev.kueno.orcawear.ui.theme.parseHexColor
@@ -61,6 +64,21 @@ import dev.kueno.orcawear.ui.theme.parseHexColor
 // Hoisted immutable shapes (previously allocated on every recomposition).
 private val SheetChipShape = RoundedCornerShape(24.dp)
 private val BotPickerRowShape = RoundedCornerShape(26.dp)
+
+/** Secondary label for the "Sinkronkan Config" chip. Pure for unit tests. */
+internal fun configSyncStatusLabel(state: ConfigSyncUiState): String = when (state.syncState) {
+    SyncState.LOADING -> "Menyinkronkan…"
+    SyncState.SUCCESS -> state.message ?: "Config diperbarui"
+    SyncState.ERROR -> state.message ?: "Gagal sync"
+    SyncState.IDLE -> "Update bot tanpa ADB"
+}
+
+/** Secondary label color for the "Sinkronkan Config" chip. Pure for unit tests. */
+internal fun configSyncStatusColor(state: ConfigSyncUiState): Color = when (state.syncState) {
+    SyncState.SUCCESS -> OrcaColors.LiveGreen
+    SyncState.ERROR -> OrcaColors.ErrorRed
+    SyncState.LOADING, SyncState.IDLE -> OrcaColors.TextSecondary
+}
 
 @Composable
 fun BotSwitcherSheet(
@@ -78,6 +96,9 @@ fun BotSwitcherSheet(
     onCycleVoiceLanguage: () -> Unit,
     onClearActiveChat: () -> Unit,
     onDismiss: () -> Unit,
+    configSync: ConfigSyncUiState = ConfigSyncUiState(),
+    onOpenStatusAutomations: () -> Unit = {},
+    onSyncConfig: () -> Unit = {},
     isBackgroundPreview: Boolean = false
 ) {
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
@@ -139,6 +160,37 @@ fun BotSwitcherSheet(
                     avatarVersion = avatarVersion,
                     onClick = { onSelectBot(bot.id) },
                     interactionEnabled = !isBackgroundPreview
+                )
+            }
+
+            item(key = "workspace_label") {
+                Text(
+                    text = "Workspace",
+                    color = OrcaColors.TextMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                )
+            }
+
+            item(key = "status_automations") {
+                CycleSettingChip(
+                    label = "Status & Otomasi",
+                    valueLabel = "Agent aktif & otomasi · ${activeBot.host.ifBlank { activeBot.name }}",
+                    iconRes = R.drawable.ic_chevron_down,
+                    onClick = onOpenStatusAutomations,
+                    interactionEnabled = !isBackgroundPreview
+                )
+            }
+
+            item(key = "sync_config") {
+                CycleSettingChip(
+                    label = "Sinkronkan Config",
+                    valueLabel = configSyncStatusLabel(configSync),
+                    valueColor = configSyncStatusColor(configSync),
+                    iconRes = R.drawable.ic_refresh,
+                    onClick = onSyncConfig,
+                    interactionEnabled = !isBackgroundPreview && configSync.syncState != SyncState.LOADING
                 )
             }
 
@@ -302,7 +354,9 @@ private fun CycleSettingChip(
     label: String,
     valueLabel: String,
     onClick: () -> Unit,
-    interactionEnabled: Boolean = true
+    interactionEnabled: Boolean = true,
+    iconRes: Int = R.drawable.ic_refresh,
+    valueColor: Color = OrcaColors.TextSecondary
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -325,7 +379,7 @@ private fun CycleSettingChip(
             )
             Text(
                 text = valueLabel,
-                color = OrcaColors.TextSecondary,
+                color = valueColor,
                 fontSize = 10.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -333,8 +387,8 @@ private fun CycleSettingChip(
         }
         Spacer(modifier = Modifier.width(6.dp))
         Icon(
-            painter = painterResource(id = R.drawable.ic_refresh),
-            contentDescription = "Ganti $label",
+            painter = painterResource(id = iconRes),
+            contentDescription = "Buka $label",
             tint = OrcaColors.TextSecondary,
             modifier = Modifier.size(14.dp)
         )
