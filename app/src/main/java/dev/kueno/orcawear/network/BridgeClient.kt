@@ -10,9 +10,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
@@ -37,7 +37,8 @@ sealed class BridgeConfigSyncResult {
     data class Success(
         val config: AppConfig,
         val explicitQuickReplyBotIds: Set<String>? = null,
-        val explicitAccentBotIds: Set<String>? = null
+        val explicitAccentBotIds: Set<String>? = null,
+        val explicitNtfyBaseUrl: Boolean? = null
     ) : BridgeConfigSyncResult()
     data object DemoMode : BridgeConfigSyncResult()
     data class Failure(val reason: String) : BridgeConfigSyncResult()
@@ -132,12 +133,13 @@ class BridgeClient(
                     }.getOrNull()
                     val config = parsed?.config
                     if (parsed != null && parsed.ok && config != null) {
-                        val (explicitQuickIds, explicitAccentIds) = extractExplicitBotFields(body)
+                        val explicitFields = extractExplicitConfigFields(body)
                         // Normalize so quickReplies/trimming stay consistent with disk-loaded config.
                         BridgeConfigSyncResult.Success(
                             config = ConfigLoader.normalizeConfig(config),
-                            explicitQuickReplyBotIds = explicitQuickIds,
-                            explicitAccentBotIds = explicitAccentIds
+                            explicitQuickReplyBotIds = explicitFields.quickReplyBotIds,
+                            explicitAccentBotIds = explicitFields.accentBotIds,
+                            explicitNtfyBaseUrl = explicitFields.hasNtfyBaseUrl
                         )
                     } else {
                         BridgeConfigSyncResult.Failure("Respons config tidak valid")
@@ -161,17 +163,28 @@ class BridgeClient(
         return builder
     }
 
-    private fun extractExplicitBotFields(rawBody: String): Pair<Set<String>?, Set<String>?> {
+    private data class ExplicitConfigFields(
+        val quickReplyBotIds: Set<String>?,
+        val accentBotIds: Set<String>?,
+        val hasNtfyBaseUrl: Boolean?
+    )
+
+    private fun extractExplicitConfigFields(rawBody: String): ExplicitConfigFields {
         return runCatching {
-            val bots = json.parseToJsonElement(rawBody)
+            val configObj = json.parseToJsonElement(rawBody)
                 .jsonObject["config"]
-                ?.jsonObject?.get("bots")
-                ?.jsonArray
-                ?: return@runCatching null to null
+                ?.jsonObject
+                ?: return@runCatching ExplicitConfigFields(null, null, null)
+            val baseUrlPrim = configObj["ntfyBaseUrl"] as? JsonPrimitive
+            val hasNtfyBaseUrl = baseUrlPrim != null &&
+                baseUrlPrim.isString &&
+                baseUrlPrim.content.trim().isNotEmpty()
+            val bots = configObj["bots"] as? JsonArray
+                ?: return@runCatching ExplicitConfigFields(null, null, hasNtfyBaseUrl)
             val quickIds = mutableSetOf<String>()
             val accentIds = mutableSetOf<String>()
             for (element in bots) {
-                val obj = element.jsonObject
+                val obj = element as? JsonObject ?: continue
                 val idPrim = obj["id"] as? JsonPrimitive
                 val id = if (idPrim != null && idPrim.isString) {
                     idPrim.content.trim().lowercase()
@@ -187,8 +200,8 @@ class BridgeClient(
                     accentIds.add(id)
                 }
             }
-            quickIds.toSet() to accentIds.toSet()
-        }.getOrDefault(null to null)
+            ExplicitConfigFields(quickIds.toSet(), accentIds.toSet(), hasNtfyBaseUrl)
+        }.getOrDefault(ExplicitConfigFields(null, null, null))
     }
 
     companion object {

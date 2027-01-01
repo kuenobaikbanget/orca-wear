@@ -1064,6 +1064,15 @@ class ChunkedPublishEndToEndTest(unittest.TestCase):
         # no words lost across the chunk boundaries
         self.assertEqual(120, sum(len(body.split()) for body in bodies))
 
+    def _run_with_mocked_bridge_sleep(self, config):
+        """Patch only bridge.time.sleep so stdlib subprocess polling never hits the mock."""
+        fake_time = mock.Mock(wraps=time)
+        sleep_mock = mock.Mock()
+        fake_time.sleep = sleep_mock
+        with mock.patch.object(bridge, "time", fake_time):
+            bridge.process_webhook(config, self._payload())
+        return sleep_mock
+
     def test_chunk_delay_sec_pauses_between_chunks(self):
         config = make_config(
             self.ntfy_port, max_reply_chars=100, max_reply_chunks=10,
@@ -1072,8 +1081,7 @@ class ChunkedPublishEndToEndTest(unittest.TestCase):
         config["bots"]["betmen"]["argv"] = [
             sys.executable, "-c", "print('word ' * 100)",
         ]
-        with mock.patch.object(bridge.time, "sleep") as sleep_mock:
-            bridge.process_webhook(config, self._payload())
+        sleep_mock = self._run_with_mocked_bridge_sleep(config)
         received = MockNtfyHandler.received
         self.assertGreater(len(received), 1)
         self.assertEqual(len(received) - 1, sleep_mock.call_count)
@@ -1088,8 +1096,7 @@ class ChunkedPublishEndToEndTest(unittest.TestCase):
         config["bots"]["betmen"]["argv"] = [
             sys.executable, "-c", "print('word ' * 100)",
         ]
-        with mock.patch.object(bridge.time, "sleep") as sleep_mock:
-            bridge.process_webhook(config, self._payload())
+        sleep_mock = self._run_with_mocked_bridge_sleep(config)
         self.assertGreater(len(MockNtfyHandler.received), 1)
         sleep_mock.assert_not_called()
 
@@ -1099,8 +1106,7 @@ class ChunkedPublishEndToEndTest(unittest.TestCase):
         config["bots"]["betmen"]["argv"] = [
             sys.executable, "-c", "print('word ' * 100)",
         ]
-        with mock.patch.object(bridge.time, "sleep") as sleep_mock:
-            bridge.process_webhook(config, self._payload())
+        sleep_mock = self._run_with_mocked_bridge_sleep(config)
         received = MockNtfyHandler.received
         self.assertGreater(len(received), 1)
         self.assertEqual(len(received) - 1, sleep_mock.call_count)
@@ -2792,22 +2798,33 @@ class OrcaWatcherTest(unittest.TestCase):
 
     def test_start_seeds_baseline_and_stop_sets_event(self):
         published = []
+        seeded = threading.Event()
         watcher = self._watcher(
             [self._status(agents=[{"id": "a1", "state": "working"}])],
             published,
-            config={"watcher": {"title": "Orca", "interval_sec": 1}},
+            config={"watcher": {"title": "Orca", "interval_sec": 60}},
         )
+        orig_poll_once = watcher.poll_once
+
+        def tracked_poll_once():
+            try:
+                return orig_poll_once()
+            finally:
+                if watcher._seeded:
+                    seeded.set()
+
+        watcher.poll_once = tracked_poll_once
         watcher.start()
         try:
-            deadline = time.monotonic() + 5
-            while not watcher._seeded and time.monotonic() < deadline:
-                time.sleep(0.05)
+            self.assertTrue(seeded.wait(timeout=5), "watcher did not seed baseline")
             self.assertTrue(watcher._seeded)
             self.assertEqual([], published, "baseline seeding must not publish")
             self.assertTrue(watcher._thread.is_alive())
         finally:
             watcher.stop()
+            watcher._thread.join(timeout=5)
         self.assertTrue(watcher._stop_event.is_set())
+        self.assertFalse(watcher._thread.is_alive())
 
 
 # ---------------------------------------------------------------------------

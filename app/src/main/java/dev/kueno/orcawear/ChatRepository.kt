@@ -330,7 +330,8 @@ class ChatRepository(private val application: Application) {
                             current = latest.config,
                             synced = result.config,
                             explicitQuickReplyBotIds = result.explicitQuickReplyBotIds,
-                            explicitAccentBotIds = result.explicitAccentBotIds
+                            explicitAccentBotIds = result.explicitAccentBotIds,
+                            explicitNtfyBaseUrl = result.explicitNtfyBaseUrl
                         )
                         val saved = ConfigLoader.saveExternalConfig(application, merged)
                         if (!saved) {

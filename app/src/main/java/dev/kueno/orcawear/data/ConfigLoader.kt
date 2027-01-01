@@ -177,13 +177,16 @@ object ConfigLoader {
      * preserve existing quick replies while an explicit `[]` clears them. When
      * `null`, every synced bot's `quickReplies` list is applied as-is.
      * Similarly, [explicitAccentBotIds] preserves existing `accentHex` when the
-     * server omitted or blanked it (preventing normalization to the default cyan).
+     * server omitted or blanked it (preventing normalization to the default cyan),
+     * and [explicitNtfyBaseUrl] preserves existing `ntfyBaseUrl` when the server
+     * omitted or blanked it (preventing deserialization/normalization to `ntfy.sh`).
      */
     fun mergeSyncedConfig(
         current: AppConfig,
         synced: AppConfig,
         explicitQuickReplyBotIds: Set<String>? = null,
-        explicitAccentBotIds: Set<String>? = null
+        explicitAccentBotIds: Set<String>? = null,
+        explicitNtfyBaseUrl: Boolean? = null
     ): AppConfig {
         val rawAccentById = synced.bots
             .filter { it.id.isNotBlank() }
@@ -237,11 +240,12 @@ object ConfigLoader {
                 }
             }
         }
+        val hasExplicitNtfyBaseUrl = explicitNtfyBaseUrl ?: synced.ntfyBaseUrl.trim().isNotEmpty()
         return AppConfig(
-            ntfyBaseUrl = if (synced.ntfyBaseUrl.trim().isBlank()) {
-                current.ntfyBaseUrl
-            } else {
+            ntfyBaseUrl = if (hasExplicitNtfyBaseUrl) {
                 normalized.ntfyBaseUrl
+            } else {
+                current.ntfyBaseUrl
             },
             ntfyTopic = if (synced.ntfyTopic.trim().isBlank()) {
                 current.ntfyTopic

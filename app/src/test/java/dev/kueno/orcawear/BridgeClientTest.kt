@@ -426,6 +426,16 @@ class BridgeClientTest {
                 """.trimIndent()
             )
         )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"ok": true, "config": {"ntfyBaseUrl": "   ", "bots": []}}"""
+            )
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"ok": true, "config": {"ntfyBaseUrl": "https://ntfy.vps.example", "bots": []}}"""
+            )
+        )
         server.start()
         try {
             val client = BridgeClient()
@@ -434,6 +444,13 @@ class BridgeClientTest {
             val result = client.fetchClientConfig(bot) as BridgeConfigSyncResult.Success
             assertEquals(setOf("cola"), result.explicitQuickReplyBotIds)
             assertEquals(setOf("cola"), result.explicitAccentBotIds)
+            assertEquals(false, result.explicitNtfyBaseUrl)
+
+            val blankUrlResult = client.fetchClientConfig(bot) as BridgeConfigSyncResult.Success
+            assertEquals(false, blankUrlResult.explicitNtfyBaseUrl)
+
+            val explicitUrlResult = client.fetchClientConfig(bot) as BridgeConfigSyncResult.Success
+            assertEquals(true, explicitUrlResult.explicitNtfyBaseUrl)
         } finally {
             server.shutdown()
         }

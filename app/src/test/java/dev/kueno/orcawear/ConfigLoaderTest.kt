@@ -450,6 +450,27 @@ class ConfigLoaderTest {
     }
 
     @Test
+    fun `mergeSyncedConfig preserves ntfyBaseUrl when explicitNtfyBaseUrl is false`() {
+        val current = AppConfig(ntfyBaseUrl = "https://ntfy.vps.example")
+        // Simulates BridgeClient normalizing an omitted/blank ntfyBaseUrl to default ntfy.sh.
+        val normalizedSynced = AppConfig(ntfyBaseUrl = "https://ntfy.sh")
+
+        val preserved = ConfigLoader.mergeSyncedConfig(
+            current = current,
+            synced = normalizedSynced,
+            explicitNtfyBaseUrl = false
+        )
+        assertEquals("https://ntfy.vps.example", preserved.ntfyBaseUrl)
+
+        val overridden = ConfigLoader.mergeSyncedConfig(
+            current = current,
+            synced = normalizedSynced,
+            explicitNtfyBaseUrl = true
+        )
+        assertEquals("https://ntfy.sh", overridden.ntfyBaseUrl)
+    }
+
+    @Test
     fun `saveConfigToFile returns false when the target path is not writable`() {
         val blocker = File(tempFolder.root, "blocker")
         blocker.writeText("i am a file, not a directory")
