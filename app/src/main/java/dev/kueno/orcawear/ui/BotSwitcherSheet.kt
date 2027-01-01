@@ -1,11 +1,14 @@
 package dev.kueno.orcawear.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +40,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
@@ -113,6 +117,8 @@ fun BotSwitcherSheet(
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
     var armedClear by remember { mutableStateOf(false) }
+    val animationsEnabled = rememberAnimationsEnabled()
+    val motionEnabled = animationsEnabled && !isBackgroundPreview
 
     LaunchedEffect(Unit) {
         // Background previews (swipe-to-dismiss reveal) must not steal rotary focus.
@@ -168,6 +174,7 @@ fun BotSwitcherSheet(
                     unreadCount = unreadCount,
                     avatarVersion = avatarVersion,
                     onClick = { onSelectBot(bot.id) },
+                    motionEnabled = motionEnabled,
                     interactionEnabled = !isBackgroundPreview
                 )
             }
@@ -188,6 +195,7 @@ fun BotSwitcherSheet(
                     valueLabel = "Agent aktif & otomasi · ${activeBot.host.ifBlank { activeBot.name }}",
                     iconRes = R.drawable.ic_chevron_down,
                     onClick = onOpenStatusAutomations,
+                    motionEnabled = motionEnabled,
                     interactionEnabled = !isBackgroundPreview
                 )
             }
@@ -199,6 +207,7 @@ fun BotSwitcherSheet(
                     valueColor = configSyncStatusColor(configSync),
                     iconRes = R.drawable.ic_refresh,
                     onClick = onSyncConfig,
+                    motionEnabled = motionEnabled,
                     interactionEnabled = !isBackgroundPreview && configSync.syncState != SyncState.LOADING
                 )
             }
@@ -269,6 +278,7 @@ fun BotSwitcherSheet(
                         BackgroundNotifyMode.OFF -> "Mati"
                     },
                     onClick = onCycleBackgroundNotifyMode,
+                    motionEnabled = motionEnabled,
                     interactionEnabled = !isBackgroundPreview
                 )
             }
@@ -282,14 +292,32 @@ fun BotSwitcherSheet(
                         VoiceLanguage.EN -> "English"
                     },
                     onClick = onCycleVoiceLanguage,
+                    motionEnabled = motionEnabled,
                     interactionEnabled = !isBackgroundPreview
                 )
             }
 
             item(key = "clear_chat") {
                 val activeCount = messageCounts[activeBot.id] ?: 0
-                val borderColor = if (armedClear) OrcaColors.ErrorRed.copy(alpha = 0.7f) else OrcaColors.BotBorder
-                val textColor = if (armedClear) OrcaColors.ErrorRed else OrcaColors.TextPrimary
+                val borderColor = sheetStateColor(
+                    targetColor = if (armedClear) {
+                        OrcaColors.ErrorRed.copy(alpha = 0.7f)
+                    } else {
+                        OrcaColors.BotBorder
+                    },
+                    motionEnabled = motionEnabled,
+                    animationLabel = "clearChatBorder"
+                )
+                val textColor = sheetStateColor(
+                    targetColor = if (armedClear) OrcaColors.ErrorRed else OrcaColors.TextPrimary,
+                    motionEnabled = motionEnabled,
+                    animationLabel = "clearChatText"
+                )
+                val clearText = when {
+                    activeCount == 0 -> "Chat ${activeBot.name} kosong"
+                    armedClear -> "Ketuk lagi untuk hapus"
+                    else -> "Hapus chat ${activeBot.name}"
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
@@ -318,17 +346,13 @@ fun BotSwitcherSheet(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = when {
-                            activeCount == 0 -> "Chat ${activeBot.name} kosong"
-                            armedClear -> "Ketuk lagi untuk hapus"
-                            else -> "Hapus chat ${activeBot.name}"
-                        },
+                    SheetStateText(
+                        text = clearText,
                         color = if (activeCount > 0) textColor else OrcaColors.TextMuted,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        motionEnabled = motionEnabled,
+                        animationLabel = "clearChatLabel"
                     )
                 }
             }
@@ -366,8 +390,14 @@ private fun CycleSettingChip(
     onClick: () -> Unit,
     interactionEnabled: Boolean = true,
     iconRes: Int = R.drawable.ic_refresh,
-    valueColor: Color = OrcaColors.TextSecondary
+    valueColor: Color = OrcaColors.TextSecondary,
+    motionEnabled: Boolean = true
 ) {
+    val displayValueColor = sheetStateColor(
+        targetColor = valueColor,
+        motionEnabled = motionEnabled,
+        animationLabel = "cycleSettingValueColor"
+    )
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
@@ -387,12 +417,13 @@ private fun CycleSettingChip(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
+            SheetStateText(
                 text = valueLabel,
-                color = valueColor,
+                color = displayValueColor,
                 fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                modifier = Modifier.fillMaxWidth(),
+                motionEnabled = motionEnabled,
+                animationLabel = "cycleSettingValue"
             )
         }
         Spacer(modifier = Modifier.width(6.dp))
@@ -406,6 +437,63 @@ private fun CycleSettingChip(
 }
 
 @Composable
+private fun SheetStateText(
+    text: String,
+    color: Color,
+    fontSize: TextUnit,
+    modifier: Modifier = Modifier,
+    fontWeight: FontWeight? = null,
+    motionEnabled: Boolean,
+    animationLabel: String
+) {
+    if (motionEnabled) {
+        AnimatedContent(
+            targetState = text,
+            modifier = modifier,
+            transitionSpec = {
+                fadeIn(tween(durationMillis = 160)) togetherWith
+                    fadeOut(tween(durationMillis = 160))
+            },
+            label = animationLabel
+        ) { targetText ->
+            Text(
+                text = targetText,
+                color = color,
+                fontSize = fontSize,
+                fontWeight = fontWeight,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    } else {
+        Text(
+            text = text,
+            color = color,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+private fun sheetStateColor(
+    targetColor: Color,
+    motionEnabled: Boolean,
+    animationLabel: String
+): Color {
+    if (!motionEnabled) return targetColor
+    val color by animateColorAsState(
+        targetValue = targetColor,
+        animationSpec = tween(durationMillis = 160),
+        label = animationLabel
+    )
+    return color
+}
+
+@Composable
 private fun BotPickerRow(
     bot: BotConfig,
     isSelected: Boolean,
@@ -413,6 +501,7 @@ private fun BotPickerRow(
     unreadCount: Int,
     avatarVersion: Int,
     onClick: () -> Unit,
+    motionEnabled: Boolean = true,
     interactionEnabled: Boolean = true
 ) {
     val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
@@ -486,26 +575,17 @@ private fun BotPickerRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            AnimatedVisibility(
-                visible = unreadCount > 0,
-                enter = fadeIn(tween(160)) + scaleIn(tween(160)),
-                exit = fadeOut(tween(120)) + scaleOut(tween(120)),
-                label = "unreadBadge"
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(OrcaColors.DefaultAccent)
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
+            if (motionEnabled) {
+                AnimatedVisibility(
+                    visible = unreadCount > 0,
+                    enter = fadeIn(tween(160)) + scaleIn(tween(160)),
+                    exit = fadeOut(tween(120)) + scaleOut(tween(120)),
+                    label = "unreadBadge"
                 ) {
-                    Text(
-                        text = if (unreadCount > 99) "99+" else unreadCount.toString(),
-                        color = OrcaColors.PureBlack,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    UnreadCountBadge(unreadCount = unreadCount)
                 }
+            } else if (unreadCount > 0) {
+                UnreadCountBadge(unreadCount = unreadCount)
             }
             Box(
                 contentAlignment = Alignment.Center,
@@ -521,14 +601,53 @@ private fun BotPickerRow(
                     fontWeight = FontWeight.Medium
                 )
             }
-            if (isSelected) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_check),
-                    contentDescription = "Aktif",
-                    tint = accent,
-                    modifier = Modifier.size(14.dp)
-                )
+            if (motionEnabled) {
+                AnimatedVisibility(
+                    visible = isSelected,
+                    modifier = Modifier.size(14.dp),
+                    enter = fadeIn(tween(140)) + scaleIn(
+                        animationSpec = tween(140),
+                        initialScale = 0.75f
+                    ),
+                    exit = fadeOut(tween(120)) + scaleOut(
+                        animationSpec = tween(120),
+                        targetScale = 0.75f
+                    ),
+                    label = "selectedBotCheck"
+                ) {
+                    BotCheckIcon(accent = accent)
+                }
+            } else if (isSelected) {
+                BotCheckIcon(accent = accent)
             }
         }
     }
+}
+
+@Composable
+private fun UnreadCountBadge(unreadCount: Int) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(OrcaColors.DefaultAccent)
+            .padding(horizontal = 5.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+            color = OrcaColors.PureBlack,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+private fun BotCheckIcon(accent: Color) {
+    Icon(
+        painter = painterResource(id = R.drawable.ic_check),
+        contentDescription = "Aktif",
+        tint = accent,
+        modifier = Modifier.size(14.dp)
+    )
 }
