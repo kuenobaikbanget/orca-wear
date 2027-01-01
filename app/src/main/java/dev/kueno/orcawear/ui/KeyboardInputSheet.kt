@@ -1,5 +1,16 @@
 package dev.kueno.orcawear.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -16,8 +27,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.res.painterResource
-import dev.kueno.orcawear.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -27,11 +36,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.kueno.orcawear.R
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.ScalingLazyListAnchorType
 import androidx.wear.compose.foundation.lazy.items
@@ -238,6 +256,67 @@ internal fun applyMentionPrefix(mentionToken: String?, text: String): String {
 // Hoisted immutable shape (previously allocated on every recomposition).
 private val QuickReplyShape = RoundedCornerShape(22.dp)
 
+private data class KeyboardTextState(
+    val text: String,
+    val color: Color
+)
+
+@Composable
+private fun KeyboardTextCrossfade(
+    state: KeyboardTextState,
+    animationsEnabled: Boolean,
+    fontSize: TextUnit,
+    fontWeight: FontWeight,
+    modifier: Modifier = Modifier,
+    label: String
+) {
+    AnimatedContent(
+        targetState = state,
+        modifier = modifier,
+        contentAlignment = Alignment.Center,
+        transitionSpec = {
+            if (animationsEnabled) {
+                fadeIn(tween(160)) togetherWith fadeOut(tween(160))
+            } else {
+                EnterTransition.None togetherWith ExitTransition.None
+            }
+        },
+        label = label
+    ) { target ->
+        Text(
+            text = target.text,
+            color = target.color,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun KeyboardMicButton(
+    mention: String,
+    onClick: () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(OrcaColors.SecondaryButtonSurface)
+            .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
+            .wearPressClickable(onClick = onClick)
+    ) {
+        Icon(
+            painter = painterResource(id = R.drawable.ic_mic),
+            contentDescription = "Bicara ke $mention",
+            tint = OrcaColors.TextPrimary,
+            modifier = Modifier.size(17.dp)
+        )
+    }
+}
+
 @Composable
 fun KeyboardInputSheet(
     bot: BotConfig,
@@ -251,6 +330,7 @@ fun KeyboardInputSheet(
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
     val quickReplies = bot.quickReplies.ifEmpty { DEFAULT_QUICK_REPLIES }
+    val animationsEnabled = rememberAnimationsEnabled()
     val mentionOptions = remember(bot.isGroup, bot.members) { buildGroupMentionOptions(bot) }
     var selectedMention by remember(bot.id, initialSelectedMention) {
         mutableStateOf(
@@ -288,14 +368,16 @@ fun KeyboardInputSheet(
         ) {
             item(key = "title") {
                 val targetLabel = selectedMention ?: bot.name
-                Text(
-                    text = "Kirim ke $targetLabel",
-                    color = OrcaColors.TextSecondary,
+                KeyboardTextCrossfade(
+                    state = KeyboardTextState(
+                        text = "Kirim ke $targetLabel",
+                        color = OrcaColors.TextSecondary
+                    ),
+                    animationsEnabled = animationsEnabled,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(bottom = 2.dp)
+                    modifier = Modifier.padding(bottom = 2.dp),
+                    label = "keyboardTitle"
                 )
             }
 
@@ -323,23 +405,47 @@ fun KeyboardInputSheet(
                                             resolveMemberAccentColor(bot, option.token.removePrefix("@"))
                                         }
                                     }
-                                    val bgColor = if (isSelected) {
-                                        chipAccent.copy(alpha = 0.24f)
-                                    } else {
-                                        OrcaColors.CardSurface
-                                    }
-                                    val borderColor = if (isSelected) {
-                                        chipAccent
-                                    } else {
-                                        OrcaColors.SubtleBorder
-                                    }
-                                    val textColor = if (isSelected) chipAccent else OrcaColors.TextPrimary
+                                    val chipBackground by animateColorAsState(
+                                        targetValue = if (isSelected) {
+                                            chipAccent.copy(alpha = 0.24f)
+                                        } else {
+                                            OrcaColors.CardSurface
+                                        },
+                                        animationSpec = if (animationsEnabled) tween(160) else snap(),
+                                        label = "mentionChipBackground"
+                                    )
+                                    val chipBorder by animateColorAsState(
+                                        targetValue = if (isSelected) {
+                                            chipAccent
+                                        } else {
+                                            OrcaColors.SubtleBorder
+                                        },
+                                        animationSpec = if (animationsEnabled) tween(160) else snap(),
+                                        label = "mentionChipBorder"
+                                    )
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
                                             .clip(CircleShape)
-                                            .background(bgColor)
-                                            .border(1.dp, borderColor, CircleShape)
+                                            .drawBehind {
+                                                val strokeWidth = 1.dp.toPx()
+                                                drawRoundRect(
+                                                    color = chipBackground,
+                                                    cornerRadius = CornerRadius(size.minDimension / 2f)
+                                                )
+                                                drawRoundRect(
+                                                    color = chipBorder,
+                                                    topLeft = Offset(strokeWidth / 2f, strokeWidth / 2f),
+                                                    size = Size(
+                                                        width = size.width - strokeWidth,
+                                                        height = size.height - strokeWidth
+                                                    ),
+                                                    cornerRadius = CornerRadius(
+                                                        (size.minDimension - strokeWidth) / 2f
+                                                    ),
+                                                    style = Stroke(width = strokeWidth)
+                                                )
+                                            }
                                             .wearPressClickable(
                                                 onClick = {
                                                     selectedMention = option.token
@@ -348,13 +454,15 @@ fun KeyboardInputSheet(
                                             )
                                             .padding(horizontal = 9.dp, vertical = 6.dp)
                                     ) {
-                                        Text(
-                                            text = option.label,
-                                            color = textColor,
+                                        KeyboardTextCrossfade(
+                                            state = KeyboardTextState(
+                                                text = option.label,
+                                                color = if (isSelected) chipAccent else OrcaColors.TextPrimary
+                                            ),
+                                            animationsEnabled = animationsEnabled,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            label = "mentionChipLabel"
                                         )
                                     }
                                 }
@@ -395,22 +503,31 @@ fun KeyboardInputSheet(
                             maxLines = 1
                         )
                     }
-                    if (selectedMention != null) {
+                    if (mentionOptions.isNotEmpty()) {
                         Box(
                             contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(OrcaColors.SecondaryButtonSurface)
-                                .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
-                                .wearPressClickable(onClick = { onOpenVoiceWithMention(selectedMention) })
+                            modifier = Modifier.size(38.dp)
                         ) {
-                            Icon(
-                                painter = painterResource(id = R.drawable.ic_mic),
-                                contentDescription = "Bicara ke $selectedMention",
-                                tint = OrcaColors.TextPrimary,
-                                modifier = Modifier.size(17.dp)
-                            )
+                            AnimatedContent(
+                                targetState = selectedMention,
+                                contentAlignment = Alignment.Center,
+                                transitionSpec = {
+                                    if (animationsEnabled) {
+                                        (fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.85f)) togetherWith
+                                            (fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.85f))
+                                    } else {
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    }
+                                },
+                                label = "groupMic"
+                            ) { mention ->
+                                if (mention != null) {
+                                    KeyboardMicButton(
+                                        mention = mention,
+                                        onClick = { onOpenVoiceWithMention(mention) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -428,13 +545,15 @@ fun KeyboardInputSheet(
                         .wearPressClickable(onClick = { onQuickReply(composedText) })
                         .padding(horizontal = 14.dp, vertical = 9.dp)
                 ) {
-                    Text(
-                        text = composedText,
-                        color = OrcaColors.TextPrimary,
+                    KeyboardTextCrossfade(
+                        state = KeyboardTextState(
+                            text = composedText,
+                            color = OrcaColors.TextPrimary
+                        ),
+                        animationsEnabled = animationsEnabled,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        label = "quickReplyText"
                     )
                 }
             }
