@@ -9,6 +9,8 @@ Python 3 standard library only.
 """
 
 import argparse
+from collections import deque
+import hashlib
 import hmac
 import json
 import os
@@ -523,6 +525,10 @@ def run_command_bot(bot_cfg, payload):
     env["ORCA_VIA"] = str(payload.get("via") or "")
     env["ORCA_SOURCE"] = str(payload.get("source") or "")
     env["ORCA_ACTION_ID"] = str(payload.get("action_id") or "")
+    if payload.get("group_member_id"):
+        env["ORCA_GROUP_MEMBER_ID"] = str(payload["group_member_id"])
+    if payload.get("group_member_name"):
+        env["ORCA_GROUP_MEMBER_NAME"] = str(payload["group_member_name"])
 
     timeout = int(bot_cfg.get("timeout_sec") or 120)
     argv = bot_cfg.get("argv")
@@ -599,8 +605,9 @@ def extract_request_id(send_output):
     raise RuntimeError("could not find requestId in orca agent send output")
 
 
-def extract_latest_assistant_reply(read_output):
-    """Pull the newest assistant message out of `orca agent read ... --json`."""
+def extract_latest_assistant_message(read_output):
+    """Pull `(message_id, text)` for the newest assistant message from
+    `orca agent read ... --json`, or `None` if no assistant message exists."""
     data = json.loads(read_output)
     # Unwrap the standard Orca CLI envelope: {"ok": true, "result": {...}}
     if isinstance(data, dict) and isinstance(data.get("result"), dict):
@@ -617,7 +624,7 @@ def extract_latest_assistant_reply(read_output):
         if messages is None and isinstance(data.get("message"), dict):
             messages = [data["message"]]
     if not messages:
-        raise RuntimeError("no messages found in orca agent read output")
+        return None
 
     for message in reversed(messages):
         if not isinstance(message, dict):
@@ -640,8 +647,25 @@ def extract_latest_assistant_reply(read_output):
                     parts.append(str(part))
             content = "".join(parts)
         if content and str(content).strip():
-            return str(content).strip()
-    raise RuntimeError("no assistant reply found in orca agent read output")
+            msg_id = None
+            for id_key in (
+                "id", "messageId", "message_id", "uuid",
+                "entryId", "entry_id", "timestamp", "createdAt", "ts",
+            ):
+                val = message.get(id_key)
+                if val is not None and str(val).strip():
+                    msg_id = str(val).strip()
+                    break
+            return msg_id, str(content).strip()
+    return None
+
+
+def extract_latest_assistant_reply(read_output):
+    """Pull the newest assistant message out of `orca agent read ... --json`."""
+    latest = extract_latest_assistant_message(read_output)
+    if latest is None:
+        raise RuntimeError("no assistant reply found in orca agent read output")
+    return latest[1]
 
 
 def extract_home_chat_id(chats_output):
@@ -717,6 +741,570 @@ def run_bot(config, bot_id, bot_cfg, payload):
     if mode == "command":
         return run_command_bot(bot_cfg, payload)
     raise RuntimeError("unknown bot mode: %s" % mode)
+
+
+# ---------------------------------------------------------------------------
+# Group chat support (Assembit & generic Orca bot groups)
+# ---------------------------------------------------------------------------
+
+_MENTION_TOKEN_RE = re.compile(r"(?:^|(?<=[^\w]))@([A-Za-z0-9._-]+)")
+_DEFAULT_GROUP_RECENT_PUBLISHED_MAX = 32
+
+
+def is_group_bot(bot_cfg):
+    """Return True when a bot entry is configured as a multi-member group chat."""
+    if not isinstance(bot_cfg, dict):
+        return False
+    if str(bot_cfg.get("kind") or "").strip().lower() == "group":
+        return True
+    if str(bot_cfg.get("mode") or "").strip().lower() == "group":
+        return True
+    if _as_bool(bot_cfg.get("is_group"), False):
+        return True
+    if _as_bool(bot_cfg.get("isGroup"), False):
+        return True
+    return False
+
+
+def get_group_members(bot_cfg):
+    """Return normalized, deduplicated member dicts for a group bot."""
+    if not isinstance(bot_cfg, dict):
+        return []
+    raw_members = bot_cfg.get("members")
+    if not isinstance(raw_members, list):
+        return []
+    members = []
+    seen_ids = set()
+    for item in raw_members:
+        if not isinstance(item, dict):
+            continue
+        member_id = str(item.get("id") or "").strip()
+        if not member_id:
+            continue
+        key = member_id.lower()
+        if key in seen_ids:
+            continue
+        seen_ids.add(key)
+        name = str(item.get("name") or item.get("display_name") or member_id).strip()
+        if not name:
+            name = member_id
+        accent_color = str(
+            item.get("accentColor")
+            or item.get("accent_color")
+            or item.get("accentHex")
+            or item.get("accent_hex")
+            or ""
+        ).strip()
+        member = {
+            "id": member_id,
+            "name": name,
+            "session_id": str(item.get("session_id") or item.get("sessionId") or "").strip(),
+            "bot_name": str(item.get("bot_name") or item.get("botName") or "").strip(),
+            "accent_color": accent_color,
+        }
+        for passthrough in (
+            "mode", "argv", "command", "shell", "orca_bin",
+            "environment", "wait_timeout_sec", "timeout_sec",
+        ):
+            if item.get(passthrough) is not None:
+                member[passthrough] = item[passthrough]
+        members.append(member)
+    return members
+
+
+def resolve_group_member(bot_cfg, identifier, members=None):
+    """Look up a group member by id or display name (case-insensitive)."""
+    needle = str(identifier or "").strip().lower()
+    if not needle:
+        return None
+    candidates = members if members is not None else get_group_members(bot_cfg)
+    for member in candidates:
+        if member["id"].lower() == needle or member["name"].lower() == needle:
+            return member
+    return None
+
+
+def resolve_default_member(bot_cfg, members=None):
+    """Return the configured default member, or the first member when unset."""
+    candidates = members if members is not None else get_group_members(bot_cfg)
+    if not candidates:
+        return None
+    raw_default = str(
+        bot_cfg.get("default_member") or bot_cfg.get("defaultMember") or ""
+    ).strip()
+    if raw_default:
+        found = resolve_group_member(bot_cfg, raw_default, members=candidates)
+        if found is not None:
+            return found
+    return candidates[0]
+
+
+def get_group_poll_interval(config, bot_cfg):
+    """Return group poll interval in seconds (0.0 = polling disabled)."""
+    raw = None
+    if isinstance(bot_cfg, dict):
+        for key in ("poll_interval_seconds", "poll_interval_sec"):
+            if bot_cfg.get(key) is not None:
+                raw = bot_cfg.get(key)
+                break
+    if raw is None and isinstance(config, dict):
+        for key in ("group_poll_interval_seconds", "group_poll_interval_sec"):
+            if config.get(key) is not None:
+                raw = config.get(key)
+                break
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, bool):
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def validate_group_config(bot_cfg):
+    """Validate a group bot config dict; raises ValueError on invalid setup."""
+    if not isinstance(bot_cfg, dict):
+        raise ValueError("group bot config must be a JSON object")
+    raw_members = bot_cfg.get("members")
+    if not isinstance(raw_members, list) or not raw_members:
+        raise ValueError("group bot requires a non-empty members list")
+    seen = set()
+    for index, item in enumerate(raw_members):
+        if not isinstance(item, dict):
+            raise ValueError("group member at index %d must be an object" % index)
+        member_id = str(item.get("id") or "").strip()
+        if not member_id:
+            raise ValueError("group member at index %d missing id" % index)
+        lower_id = member_id.lower()
+        if lower_id in seen:
+            raise ValueError("duplicate group member id: %s" % member_id)
+        seen.add(lower_id)
+        session_id = str(item.get("session_id") or item.get("sessionId") or "").strip()
+        has_runner = bool(session_id or item.get("argv") or item.get("command"))
+        if not has_runner:
+            raise ValueError(
+                "group member '%s' requires session_id, argv, or command" % member_id
+            )
+    members = get_group_members(bot_cfg)
+    raw_default = str(
+        bot_cfg.get("default_member") or bot_cfg.get("defaultMember") or ""
+    ).strip()
+    if raw_default and resolve_group_member(bot_cfg, raw_default, members=members) is None:
+        raise ValueError("default_member '%s' not found in group members" % raw_default)
+    for key in ("poll_interval_seconds", "poll_interval_sec"):
+        raw_poll = bot_cfg.get(key)
+        if raw_poll is not None and raw_poll != "":
+            if isinstance(raw_poll, bool):
+                raise ValueError("%s must be a non-negative number" % key)
+            try:
+                interval = float(raw_poll)
+            except (TypeError, ValueError):
+                raise ValueError("%s must be a non-negative number" % key)
+            if interval < 0:
+                raise ValueError("%s must be a non-negative number" % key)
+    return members
+
+
+def resolve_group_targets(text, bot_cfg):
+    """Resolve which group members should receive an outgoing watch message.
+
+    Supports leading or inline `@<member_id>`, `@<member_name>` (case-insensitive),
+    and `@all`. Falls back to `default_member` (or the first member) when no
+    configured member is mentioned.
+    """
+    members = get_group_members(bot_cfg)
+    if not members:
+        raise RuntimeError("group bot has no members configured")
+    body = str(text or "")
+
+    # Check single-token mentions (@tiko, @pixa, @all, ...), ignoring email
+    # addresses such as user@pixa.com via the non-word lookbehind.
+    tokens = _MENTION_TOKEN_RE.findall(body)
+    if any(token.lower() == "all" for token in tokens):
+        return list(members)
+
+    matched = []
+    seen_ids = set()
+    for token in tokens:
+        member = resolve_group_member(bot_cfg, token, members=members)
+        if member is not None and member["id"].lower() not in seen_ids:
+            matched.append(member)
+            seen_ids.add(member["id"].lower())
+
+    # Also support multi-word member display names (e.g. `@Design Bot`).
+    for member in members:
+        if " " not in member["name"] or member["id"].lower() in seen_ids:
+            continue
+        pattern = r"(?:^|(?<=[^\w]))@" + re.escape(member["name"]) + r"(?=$|[^\w])"
+        if re.search(pattern, body, flags=re.IGNORECASE):
+            matched.append(member)
+            seen_ids.add(member["id"].lower())
+
+    if matched:
+        return matched
+    default_member = resolve_default_member(bot_cfg, members=members)
+    return [default_member] if default_member is not None else []
+
+
+def _sanitize_sender_name(sender_name):
+    return re.sub(r"[\r\n,\s]+", " ", str(sender_name or "")).strip()
+
+
+def _format_sender_tag(sender_name):
+    clean = _sanitize_sender_name(sender_name)
+    return ("sender:%s" % clean) if clean else ""
+
+
+def _strip_leading_sender_prefix(text, sender_name):
+    """Remove a redundant leading `**<sender>:** `, `**<sender>**: `, or
+    `<sender>: ` prefix so we never double-prefix group messages."""
+    clean_sender = _sanitize_sender_name(sender_name)
+    if not clean_sender or text is None:
+        return "" if text is None else str(text)
+    raw = str(text)
+    escaped = re.escape(clean_sender)
+    patterns = (
+        r"^[ \t]*\*\*" + escaped + r"\s*:\*\*[ \t]*",
+        r"^[ \t]*\*\*" + escaped + r"\*\*\s*:[ \t]*",
+        r"^[ \t]*" + escaped + r"\s*:[ \t]*",
+    )
+    for pattern in patterns:
+        match = re.match(pattern, raw, flags=re.IGNORECASE)
+        if match:
+            return raw[match.end():]
+    return raw
+
+
+def _detect_leading_group_member(text, bot_cfg):
+    """If `text` starts with `**<MemberName>:** ` matching a group member,
+    return that member's canonical display name; otherwise None."""
+    if not text or not is_group_bot(bot_cfg):
+        return None
+    raw = str(text)
+    for member in get_group_members(bot_cfg):
+        for alias in (member["name"], member["id"]):
+            escaped = re.escape(alias)
+            if re.match(
+                r"^[ \t]*\*\*" + escaped + r"\s*:\*\*[ \t]*",
+                raw,
+                flags=re.IGNORECASE,
+            ) or re.match(
+                r"^[ \t]*\*\*" + escaped + r"\*\*\s*:[ \t]*",
+                raw,
+                flags=re.IGNORECASE,
+            ):
+                return member["name"]
+    return None
+
+
+def _build_member_runner_config(config, bot_cfg, member):
+    """Construct an effective single-bot runner config for one group member."""
+    runner_cfg = {}
+    for inherited_key in (
+        "orca_bin", "environment", "wait_timeout_sec", "timeout_sec", "shell"
+    ):
+        val = get_setting(config, bot_cfg, inherited_key, None)
+        if val is not None:
+            runner_cfg[inherited_key] = val
+    for member_key in (
+        "orca_bin", "environment", "wait_timeout_sec", "timeout_sec",
+        "shell", "argv", "command", "session_id", "bot_name",
+    ):
+        if member.get(member_key):
+            runner_cfg[member_key] = member[member_key]
+    runner_cfg["display_name"] = member["name"]
+    if not runner_cfg.get("bot_name"):
+        runner_cfg["bot_name"] = member["name"]
+    member_mode = str(member.get("mode") or "").strip().lower()
+    if member_mode:
+        runner_cfg["mode"] = member_mode
+    elif runner_cfg.get("argv") or runner_cfg.get("command"):
+        runner_cfg["mode"] = "command"
+    else:
+        runner_cfg["mode"] = "orca_agent"
+    return runner_cfg
+
+
+def run_group_member(config, bot_id, bot_cfg, member, payload):
+    """Execute one targeted member of a group chat and return its raw reply."""
+    runner_cfg = _build_member_runner_config(config, bot_cfg, member)
+    member_payload = dict(payload)
+    member_payload["group_member_id"] = member["id"]
+    member_payload["group_member_name"] = member["name"]
+    return run_bot(config, bot_id, runner_cfg, member_payload)
+
+
+def _message_fingerprint(text):
+    return hashlib.sha256(str(text or "").strip().encode("utf-8")).hexdigest()
+
+
+def _read_member_latest_message(config, bot_id, bot_cfg, member):
+    """Read `(message_id, text)` for a group member's Orca agent session."""
+    runner_cfg = _build_member_runner_config(config, bot_cfg, member)
+    session_id = str(runner_cfg.get("session_id") or "").strip()
+    if not session_id:
+        return None
+    orca_bin = str(runner_cfg.get("orca_bin") or "orca")
+    environment = runner_cfg.get("environment")
+    env_args = ["--environment", str(environment)] if environment else []
+    if session_id.lower() == "home":
+        bot_name = str(
+            runner_cfg.get("bot_name") or runner_cfg.get("display_name") or member["name"]
+        ).strip()
+        chats_output = _run_orca(
+            [orca_bin, "bot", "chats", "--bot", bot_name, "--json"] + env_args,
+            timeout=30,
+        )
+        session_id = extract_home_chat_id(chats_output)
+    read_output = _run_orca(
+        [orca_bin, "agent", "read", session_id, "--json"] + env_args,
+        timeout=30,
+    )
+    return extract_latest_assistant_message(read_output)
+
+
+def has_pollable_groups(config):
+    """Return True if at least one group bot has members and poll_interval > 0."""
+    bots = config.get("bots") if isinstance(config, dict) else None
+    if not isinstance(bots, dict):
+        return False
+    for bot_cfg in bots.values():
+        if not is_group_bot(bot_cfg):
+            continue
+        if get_group_poll_interval(config, bot_cfg) <= 0:
+            continue
+        if any(m.get("session_id") for m in get_group_members(bot_cfg)):
+            return True
+    return False
+
+
+class GroupMemberPoller:
+    """Lightweight daemon poller for autonomous replies in Orca bot groups.
+
+    Periodically runs `orca agent read` on configured group member sessions.
+    - Seeds last-seen message state on first successful read (zero startup spam).
+    - Deduplicates replies already published by watch-triggered turns via
+      in-flight guards and recent-reply content fingerprints.
+    - Catches all transient CLI/network errors so it never crashes the bridge.
+    """
+
+    def __init__(self, config, reader=None, publisher=None):
+        self.config = config
+        self.reader = reader or _read_member_latest_message
+        self.publisher = publisher
+        self._lock = threading.Lock()
+        self._publish_lock = threading.Lock()
+        self._member_state = {}
+        self._in_flight = {}
+        self._recent_published = {}
+        self._next_poll_at = {}
+        self._stop_event = None
+        self._thread = None
+
+    def begin_turn(self, bot_id, member_id):
+        key = (str(bot_id), str(member_id).lower())
+        with self._lock:
+            self._in_flight[key] = self._in_flight.get(key, 0) + 1
+
+    def end_turn(self, bot_id, member_id):
+        key = (str(bot_id), str(member_id).lower())
+        with self._lock:
+            remaining = self._in_flight.get(key, 0) - 1
+            if remaining <= 0:
+                self._in_flight.pop(key, None)
+            else:
+                self._in_flight[key] = remaining
+
+    def record_direct_reply(self, bot_id, member_id, raw_reply, msg_id=None):
+        """Record a reply published directly by a watch-triggered turn so the
+        poller never double-posts it."""
+        if not raw_reply or not str(raw_reply).strip():
+            return
+        key = (str(bot_id), str(member_id).lower())
+        digest = _message_fingerprint(raw_reply)
+        with self._lock:
+            recent = self._recent_published.get(key)
+            if recent is None:
+                recent = deque(maxlen=_DEFAULT_GROUP_RECENT_PUBLISHED_MAX)
+                self._recent_published[key] = recent
+            recent.append(digest)
+            state = self._member_state.get(key)
+            if state is None:
+                state = {"seeded": True, "last_seen_id": msg_id, "last_seen_hash": digest}
+                self._member_state[key] = state
+            else:
+                state["last_seen_hash"] = digest
+                if msg_id is not None:
+                    state["last_seen_id"] = msg_id
+
+    def _pollable_groups(self):
+        bots = self.config.get("bots") if isinstance(self.config, dict) else None
+        if not isinstance(bots, dict):
+            return []
+        result = []
+        for bot_id, bot_cfg in bots.items():
+            if not is_group_bot(bot_cfg):
+                continue
+            interval = get_group_poll_interval(self.config, bot_cfg)
+            if interval <= 0:
+                continue
+            members = [m for m in get_group_members(bot_cfg) if m.get("session_id")]
+            if members:
+                result.append((bot_id, bot_cfg, interval, members))
+        return result
+
+    def poll_once(self, now=None, force=False):
+        """Run one poll sweep across all due pollable groups.
+
+        Returns a list of published event dicts `{bot_id, member_id, sender, text}`.
+        """
+        current_time = time.monotonic() if now is None else float(now)
+        published_events = []
+
+        for bot_id, bot_cfg, interval, members in self._pollable_groups():
+            with self._lock:
+                due_at = self._next_poll_at.get(bot_id, 0.0)
+                if not force and due_at > current_time:
+                    continue
+                self._next_poll_at[bot_id] = current_time + interval
+
+            title = str(bot_cfg.get("display_name") or bot_id)
+            max_chars = int(get_setting(self.config, bot_cfg, "max_reply_chars", DEFAULT_MAX_CHARS))
+            max_chunks = int(get_setting(self.config, bot_cfg, "max_reply_chunks", DEFAULT_MAX_CHUNKS))
+            preserve = get_bool_setting(self.config, bot_cfg, "preserve_inline_markdown", False)
+            chunk_delay = float(
+                get_setting(self.config, bot_cfg, "chunk_delay_sec", DEFAULT_CHUNK_DELAY_SEC)
+            )
+
+            for member in members:
+                key = (str(bot_id), member["id"].lower())
+                with self._lock:
+                    if self._in_flight.get(key, 0) > 0:
+                        continue
+                try:
+                    latest = self.reader(self.config, bot_id, bot_cfg, member)
+                except Exception as exc:
+                    sys.stderr.write(
+                        "bridge: group poll read failed (%s/%s): %r\n"
+                        % (bot_id, member["id"], exc)
+                    )
+                    continue
+
+                should_publish = False
+                reply_text = ""
+                with self._lock:
+                    if self._in_flight.get(key, 0) > 0:
+                        continue
+                    state = self._member_state.get(key)
+                    if latest is None:
+                        if state is None:
+                            self._member_state[key] = {
+                                "seeded": True,
+                                "last_seen_id": None,
+                                "last_seen_hash": None,
+                            }
+                        continue
+
+                    msg_id, content = latest
+                    content_hash = _message_fingerprint(content)
+                    if state is None or not state.get("seeded"):
+                        # First successful read: seed baseline without spamming history.
+                        self._member_state[key] = {
+                            "seeded": True,
+                            "last_seen_id": msg_id,
+                            "last_seen_hash": content_hash,
+                        }
+                        continue
+
+                    same_hash = content_hash == state.get("last_seen_hash")
+                    same_id = msg_id is not None and msg_id == state.get("last_seen_id")
+                    if same_id or (same_hash and (msg_id is None or state.get("last_seen_id") is None)):
+                        if msg_id is not None and state.get("last_seen_id") is None:
+                            state["last_seen_id"] = msg_id
+                        recent = self._recent_published.get(key)
+                        if recent and content_hash in recent:
+                            try:
+                                recent.remove(content_hash)
+                            except ValueError:
+                                pass
+                        continue
+
+                    recent = self._recent_published.get(key)
+                    if recent and content_hash in recent:
+                        try:
+                            recent.remove(content_hash)
+                        except ValueError:
+                            pass
+                        state["last_seen_id"] = msg_id
+                        state["last_seen_hash"] = content_hash
+                        continue
+
+                    state["last_seen_id"] = msg_id
+                    state["last_seen_hash"] = content_hash
+                    should_publish = True
+                    reply_text = content
+
+                if should_publish:
+                    try:
+                        cleaned_reply, actions = extract_watch_actions(reply_text)
+                        extra_tags = ["needs-attention"] if actions else None
+                        with self._publish_lock:
+                            _publish_watch_chunks(
+                                self.config,
+                                title=title,
+                                text=cleaned_reply,
+                                max_chars=max_chars,
+                                max_chunks=max_chunks,
+                                preserve=preserve,
+                                chunk_delay=chunk_delay,
+                                actions=actions or None,
+                                tags=extra_tags,
+                                sender_name=member["name"],
+                                publisher=self.publisher,
+                            )
+                        published_events.append({
+                            "bot_id": bot_id,
+                            "member_id": member["id"],
+                            "sender": member["name"],
+                            "text": reply_text,
+                        })
+                    except Exception as exc:
+                        sys.stderr.write(
+                            "bridge: group poll publish failed (%s/%s): %r\n"
+                            % (bot_id, member["id"], exc)
+                        )
+        return published_events
+
+    def start(self):
+        """Start the daemon polling thread; first sweep seeds baselines only."""
+        with self._lock:
+            if self._thread is not None:
+                return self._thread
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+
+            def _loop():
+                while not stop_event.is_set():
+                    try:
+                        self.poll_once()
+                    except Exception as exc:
+                        sys.stderr.write("bridge: group poller loop failed: %r\n" % exc)
+                    intervals = [g[2] for g in self._pollable_groups()]
+                    sleep_sec = max(1.0, min(intervals)) if intervals else 5.0
+                    stop_event.wait(min(sleep_sec, 5.0))
+
+            self._thread = threading.Thread(
+                target=_loop, name="orca-group-poller", daemon=True
+            )
+            self._thread.start()
+            return self._thread
+
+    def stop(self):
+        with self._lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
 
 
 # ---------------------------------------------------------------------------
@@ -810,10 +1398,178 @@ def publish_to_ntfy(config, title, message, actions=None, tags=None, priority=No
         return response.status
 
 
-def process_webhook(config, payload):
+def _merge_sender_tag(tags, sender_tag):
+    """Prepend `sender:<Name>` to `tags` unless a `sender:` tag is already present."""
+    result = [tag for tag in (_tag_safe(t) for t in (tags or [])) if tag]
+    if sender_tag and not any(t.lower().startswith("sender:") for t in result):
+        result.insert(0, sender_tag)
+    return result
+
+
+def _publish_watch_chunks(
+    config,
+    title,
+    text,
+    max_chars=DEFAULT_MAX_CHARS,
+    max_chunks=DEFAULT_MAX_CHUNKS,
+    preserve=False,
+    chunk_delay=DEFAULT_CHUNK_DELAY_SEC,
+    actions=None,
+    tags=None,
+    priority=None,
+    sender_name=None,
+    empty_fallback="(balasan kosong)",
+    publisher=None,
+):
+    """Split `text` for the watch and publish ordered chunks to ntfy.
+
+    When `sender_name` is set (group chat or `/notify` with `sender`):
+      - strips any redundant leading `**<sender>:** ` / `<sender>: ` prefix,
+      - reserves char/byte budget for `**<sender>:** `,
+      - prepends `**<sender>:** ` to every emitted chunk, and
+      - attaches `sender:<sender>` tag to every chunk (merged cleanly with
+        `tags` on the last chunk).
+    """
+    publish_fn = publisher or (
+        lambda t, m, actions=None, tags=None, priority=None: publish_to_ntfy(
+            config, t, m, actions=actions, tags=tags, priority=priority
+        )
+    )
+    clean_sender = _sanitize_sender_name(sender_name) if sender_name else ""
+    sender_tag = _format_sender_tag(clean_sender) if clean_sender else ""
+    speaker_prefix = ("**%s:** " % clean_sender) if clean_sender else ""
+
+    body_text = _strip_leading_sender_prefix(text, clean_sender) if clean_sender else text
+    chunk_max_chars = max_chars
+    chunk_max_bytes = DEFAULT_MAX_BYTES
+    if speaker_prefix:
+        chunk_max_chars = max(32, max_chars - len(speaker_prefix))
+        chunk_max_bytes = max(64, DEFAULT_MAX_BYTES - len(speaker_prefix.encode("utf-8")))
+
+    chunks = split_for_watch(
+        body_text,
+        max_chars=chunk_max_chars,
+        max_chunks=max_chunks,
+        max_bytes=chunk_max_bytes,
+        preserve_inline_markdown=preserve,
+    )
+    if not any(chunk.strip() for chunk in chunks):
+        chunks = [empty_fallback]
+
+    if speaker_prefix:
+        chunks = [speaker_prefix + chunk for chunk in chunks]
+
+    last_index = len(chunks) - 1
+    last_tags = _merge_sender_tag(tags, sender_tag)
+    non_last_tags = [sender_tag] if sender_tag else None
+
+    for index, chunk in enumerate(chunks):
+        if index and chunk_delay > 0:
+            # small pause so ntfy delivers the chunks in exact order
+            time.sleep(chunk_delay)
+        if index == last_index:
+            publish_fn(
+                title,
+                chunk,
+                actions=actions or None,
+                tags=last_tags or None,
+                priority=priority,
+            )
+        else:
+            publish_fn(
+                title,
+                chunk,
+                actions=None,
+                tags=non_last_tags,
+                priority=None,
+            )
+    return len(chunks)
+
+
+def process_group_webhook(config, bot_id, bot_cfg, payload, group_poller=None):
+    """Route a watch message to targeted group member(s) and publish replies
+    attributed with `Title: <group name>`, `sender:<MemberName>` tag, and
+    `**<MemberName>:** ` body prefix."""
+    title = str(bot_cfg.get("display_name") or bot_id)
+    max_chars = int(get_setting(config, bot_cfg, "max_reply_chars", DEFAULT_MAX_CHARS))
+    max_chunks = int(get_setting(config, bot_cfg, "max_reply_chunks", DEFAULT_MAX_CHUNKS))
+    preserve = get_bool_setting(config, bot_cfg, "preserve_inline_markdown", False)
+    chunk_delay = float(
+        get_setting(config, bot_cfg, "chunk_delay_sec", DEFAULT_CHUNK_DELAY_SEC)
+    )
+    try:
+        targets = resolve_group_targets(payload.get("text") or "", bot_cfg)
+    except Exception as exc:
+        try:
+            notice = format_for_watch("Error: %s" % exc, max_chars=300)
+            publish_to_ntfy(config, title, notice)
+        except Exception:
+            sys.stderr.write("bridge: failed to publish group error notice: %r\n" % exc)
+        return
+
+    publish_lock = getattr(group_poller, "_publish_lock", None) or threading.Lock()
+
+    def _handle_member(member):
+        if group_poller is not None:
+            group_poller.begin_turn(bot_id, member["id"])
+        try:
+            raw_reply = run_group_member(config, bot_id, bot_cfg, member, payload)
+            if group_poller is not None:
+                group_poller.record_direct_reply(bot_id, member["id"], raw_reply)
+            cleaned_reply, actions = extract_watch_actions(raw_reply)
+            extra_tags = ["needs-attention"] if actions else None
+            with publish_lock:
+                _publish_watch_chunks(
+                    config,
+                    title=title,
+                    text=cleaned_reply,
+                    max_chars=max_chars,
+                    max_chunks=max_chunks,
+                    preserve=preserve,
+                    chunk_delay=chunk_delay,
+                    actions=actions or None,
+                    tags=extra_tags,
+                    sender_name=member["name"],
+                )
+        except Exception as exc:
+            try:
+                notice = format_for_watch("Error: %s" % exc, max_chars=300)
+                with publish_lock:
+                    _publish_watch_chunks(
+                        config,
+                        title=title,
+                        text=notice,
+                        max_chars=max_chars,
+                        max_chunks=1,
+                        preserve=False,
+                        chunk_delay=0,
+                        sender_name=member["name"],
+                    )
+            except Exception:
+                sys.stderr.write(
+                    "bridge: failed to publish member error notice (%s/%s): %r\n"
+                    % (bot_id, member["id"], exc)
+                )
+        finally:
+            if group_poller is not None:
+                group_poller.end_turn(bot_id, member["id"])
+
+    if len(targets) == 1:
+        _handle_member(targets[0])
+    else:
+        with ThreadPoolExecutor(max_workers=len(targets)) as executor:
+            futures = [executor.submit(_handle_member, member) for member in targets]
+            for future in futures:
+                future.result()
+
+
+def process_webhook(config, payload, group_poller=None):
     """Worker-thread entry point: run the bot and publish the reply to ntfy."""
     bot_id = str(payload.get("bot") or "").strip()
     bot_cfg = get_bot_config(config, bot_id) or {}
+    if is_group_bot(bot_cfg):
+        process_group_webhook(config, bot_id, bot_cfg, payload, group_poller=group_poller)
+        return
     title = str(bot_cfg.get("display_name") or bot_id)
     max_chars = int(get_setting(config, bot_cfg, "max_reply_chars", DEFAULT_MAX_CHARS))
     max_chunks = int(get_setting(config, bot_cfg, "max_reply_chunks", DEFAULT_MAX_CHUNKS))
@@ -824,26 +1580,18 @@ def process_webhook(config, payload):
     try:
         raw_reply = run_bot(config, bot_id, bot_cfg, payload)
         cleaned_reply, actions = extract_watch_actions(raw_reply)
-        chunks = split_for_watch(
-            cleaned_reply,
+        extra_tags = ["needs-attention"] if actions else None
+        _publish_watch_chunks(
+            config,
+            title=title,
+            text=cleaned_reply,
             max_chars=max_chars,
             max_chunks=max_chunks,
-            preserve_inline_markdown=preserve,
+            preserve=preserve,
+            chunk_delay=chunk_delay,
+            actions=actions or None,
+            tags=extra_tags,
         )
-        if not any(chunk.strip() for chunk in chunks):
-            chunks = ["(balasan kosong)"]
-        last_index = len(chunks) - 1
-        for index, chunk in enumerate(chunks):
-            if index and chunk_delay > 0:
-                # small pause so ntfy delivers the chunks in exact order
-                time.sleep(chunk_delay)
-            if actions and index == last_index:
-                # action buttons belong at the very end of the reply
-                publish_to_ntfy(
-                    config, title, chunk, actions=actions, tags=["needs-attention"]
-                )
-            else:
-                publish_to_ntfy(config, title, chunk)
     except Exception as exc:  # tell the watch user something failed
         try:
             notice = format_for_watch("Error: %s" % exc, max_chars=300)
@@ -860,14 +1608,34 @@ def process_notify(config, payload):
     """Publish a proactive message (lifecycle hook, CI, external automation)
     to ntfy. Returns the number of chunks published.
 
-    Raises ValueError when `text` is missing or blank; ntfy publish failures
-    propagate to the caller.
+    Supports optional `sender` / `sender_name` / `senderName` for group speaker
+    attribution (`Tags: sender:<Name>` and `**<Name>:** ` body prefix).
+    Raises ValueError when `text` is missing/blank or `sender` is non-string;
+    ntfy publish failures propagate to the caller.
     """
     bot_id = str(payload.get("bot") or "").strip()
     bot_cfg = get_bot_config(config, bot_id) if bot_id else None
     text = payload.get("text")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("missing required field: text (non-empty string)")
+
+    raw_sender = None
+    for sender_key in ("sender", "sender_name", "senderName"):
+        if sender_key in payload and payload.get(sender_key) is not None:
+            raw_sender = payload.get(sender_key)
+            break
+    if raw_sender is not None and not isinstance(raw_sender, str):
+        raise ValueError("invalid field: sender")
+    sender_name = (raw_sender or "").strip()
+    if sender_name and bot_cfg and is_group_bot(bot_cfg):
+        matched_member = resolve_group_member(bot_cfg, sender_name)
+        if matched_member is not None:
+            sender_name = matched_member["name"]
+    elif not sender_name and bot_cfg and is_group_bot(bot_cfg):
+        detected = _detect_leading_group_member(text, bot_cfg)
+        if detected:
+            sender_name = detected
+
     title = str(payload.get("title") or "").strip()
     if not title:
         title = str(bot_cfg.get("display_name") or bot_id) if bot_cfg else "Orca"
@@ -899,27 +1667,20 @@ def process_notify(config, payload):
         tags.append("needs-attention")
     priority = _normalize_priority(payload.get("priority"))
 
-    chunks = split_for_watch(
-        cleaned,
+    return _publish_watch_chunks(
+        config,
+        title=title,
+        text=cleaned,
         max_chars=max_chars,
         max_chunks=max_chunks,
-        preserve_inline_markdown=preserve,
+        preserve=preserve,
+        chunk_delay=chunk_delay,
+        actions=actions or None,
+        tags=tags or None,
+        priority=priority,
+        sender_name=sender_name or None,
+        empty_fallback="(pesan kosong)",
     )
-    if not any(chunk.strip() for chunk in chunks):
-        chunks = ["(pesan kosong)"]
-    last_index = len(chunks) - 1
-    for index, chunk in enumerate(chunks):
-        if index and chunk_delay > 0:
-            time.sleep(chunk_delay)
-        if index == last_index:
-            # actions/tags/priority ride on the last chunk only
-            publish_to_ntfy(
-                config, title, chunk,
-                actions=actions or None, tags=tags or None, priority=priority,
-            )
-        else:
-            publish_to_ntfy(config, title, chunk)
-    return len(chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -1162,7 +1923,13 @@ def _normalize_client_bot(source, config, default_id=None, include_token=False):
         "host": str(
             source.get("host") or config.get("host_label") or config.get("host") or ""
         ),
-        "accentHex": str(source.get("accentHex") or source.get("accent_hex") or ""),
+        "accentHex": str(
+            source.get("accentHex")
+            or source.get("accent_hex")
+            or source.get("accentColor")
+            or source.get("accent_color")
+            or ""
+        ),
         "webhookUrl": str(
             source.get("webhookUrl")
             or source.get("webhook_url")
@@ -1173,6 +1940,27 @@ def _normalize_client_bot(source, config, default_id=None, include_token=False):
     }
     if isinstance(quick, list):
         bot["quickReplies"] = [str(entry) for entry in quick]
+    if is_group_bot(source):
+        bot["isGroup"] = True
+        members_out = []
+        for member in get_group_members(source):
+            entry = {
+                "id": member["id"],
+                "name": member["name"],
+            }
+            if member["accent_color"]:
+                entry["accentColor"] = member["accent_color"]
+            members_out.append(entry)
+        bot["members"] = members_out
+        default_member = resolve_default_member(source)
+        if default_member is not None:
+            bot["defaultMember"] = default_member["id"]
+        else:
+            raw_default = str(
+                source.get("defaultMember") or source.get("default_member") or ""
+            ).strip()
+            if raw_default:
+                bot["defaultMember"] = raw_default
     return bot
 
 
@@ -1567,10 +2355,10 @@ def get_worker_slots(server):
     return slots
 
 
-def run_worker(config, payload, slots):
+def run_worker(config, payload, slots, group_poller=None):
     """Worker-thread wrapper: always release the concurrency slot when done."""
     try:
-        process_webhook(config, payload)
+        process_webhook(config, payload, group_poller=group_poller)
     finally:
         slots.release()
 
@@ -1715,9 +2503,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     daemon=True,
                 )
             else:
+                group_poller = getattr(self.server, "group_poller", None)
                 worker = threading.Thread(
                     target=run_worker,
-                    args=(config, normalized, slots),
+                    args=(config, normalized, slots, group_poller),
                     daemon=True,
                 )
             worker.start()
@@ -1824,12 +2613,20 @@ def main(argv=None):
         sys.stderr.write(
             "Orca watcher enabled (interval %.0fs)\n" % watcher.interval_sec
         )
+    group_poller = None
+    if has_pollable_groups(config):
+        group_poller = GroupMemberPoller(config)
+        server.group_poller = group_poller
+        group_poller.start()
+        sys.stderr.write("Orca group member poller enabled\n")
     sys.stderr.write("Orca Wear bridge listening on http://%s:%d\n" % (host, port))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if group_poller is not None:
+            group_poller.stop()
         if watcher is not None:
             watcher.stop()
         server.server_close()

@@ -22,6 +22,7 @@ import dev.kueno.orcawear.model.BackgroundNotifyMode
 import dev.kueno.orcawear.ui.ActiveSheet
 import dev.kueno.orcawear.ui.ChatViewModel
 import dev.kueno.orcawear.ui.OrcaWearApp
+import dev.kueno.orcawear.ui.applyMentionPrefix
 import dev.kueno.orcawear.ui.theme.OrcaWearTheme
 
 class MainActivity : ComponentActivity() {
@@ -35,18 +36,23 @@ class MainActivity : ComponentActivity() {
     // even if the active bot changes while the system input activity is open.
     private var voiceTargetBotId: String? = null
     private var keyboardTargetBotId: String? = null
+    private var voiceMentionPrefix: String? = null
+    private var keyboardMentionPrefix: String? = null
 
     private val voiceRecognizerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         viewModel.onExternalInputFinished()
         val targetBotId = voiceTargetBotId
+        val mentionPrefix = voiceMentionPrefix
         voiceTargetBotId = null
+        voiceMentionPrefix = null
         if (result.resultCode == RESULT_OK) {
             val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             val spokenText = matches?.firstOrNull()?.trim().orEmpty()
-            if (spokenText.isNotEmpty()) {
-                viewModel.onVoiceRecognized(spokenText, targetBotId)
+            val finalText = applyMentionPrefix(mentionPrefix, spokenText)
+            if (finalText.isNotEmpty()) {
+                viewModel.onVoiceRecognized(finalText, targetBotId)
             }
         }
     }
@@ -56,12 +62,15 @@ class MainActivity : ComponentActivity() {
     ) { result ->
         viewModel.onExternalInputFinished()
         val targetBotId = keyboardTargetBotId
+        val mentionPrefix = keyboardMentionPrefix
         keyboardTargetBotId = null
+        keyboardMentionPrefix = null
         if (result.resultCode == RESULT_OK) {
             val bundle = RemoteInput.getResultsFromIntent(result.data)
             val typedText = bundle?.getCharSequence(REMOTE_INPUT_KEY)?.toString()?.trim().orEmpty()
-            if (typedText.isNotEmpty()) {
-                viewModel.sendMessage(text = typedText, via = "keyboard", targetBotId = targetBotId)
+            val finalText = applyMentionPrefix(mentionPrefix, typedText)
+            if (finalText.isNotEmpty()) {
+                viewModel.sendMessage(text = finalText, via = "keyboard", targetBotId = targetBotId)
             }
         }
     }
@@ -87,6 +96,8 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState != null) {
             voiceTargetBotId = savedInstanceState.getString(KEY_VOICE_TARGET_BOT_ID)
             keyboardTargetBotId = savedInstanceState.getString(KEY_KEYBOARD_TARGET_BOT_ID)
+            voiceMentionPrefix = savedInstanceState.getString(KEY_VOICE_MENTION_PREFIX)
+            keyboardMentionPrefix = savedInstanceState.getString(KEY_KEYBOARD_MENTION_PREFIX)
         }
 
         handleLaunchIntent(intent)
@@ -152,6 +163,8 @@ class MainActivity : ComponentActivity() {
         // while an external voice/keyboard input activity is showing.
         outState.putString(KEY_VOICE_TARGET_BOT_ID, voiceTargetBotId)
         outState.putString(KEY_KEYBOARD_TARGET_BOT_ID, keyboardTargetBotId)
+        outState.putString(KEY_VOICE_MENTION_PREFIX, voiceMentionPrefix)
+        outState.putString(KEY_KEYBOARD_MENTION_PREFIX, keyboardMentionPrefix)
     }
 
     private fun maybeRequestNotificationPermission() {
@@ -190,10 +203,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun launchVoiceRecognizer() {
+    private fun launchVoiceRecognizer(mentionPrefix: String? = null) {
         val uiState = viewModel.uiState.value
         val activeBot = uiState.activeBot
         voiceTargetBotId = activeBot.id
+        voiceMentionPrefix = mentionPrefix?.trim()?.ifBlank { null }
+        val promptTarget = voiceMentionPrefix ?: activeBot.name
         // Flag the transient external input BEFORE launching so the imminent
         // onStop() is treated as a short transition (no FGS/socket churn).
         viewModel.onExternalInputLaunched()
@@ -202,7 +217,7 @@ class MainActivity : ComponentActivity() {
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Bicara ke ${activeBot.name}…")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Bicara ke $promptTarget…")
             when (uiState.voiceLanguage) {
                 VoiceLanguage.ID -> {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
@@ -221,6 +236,7 @@ class MainActivity : ComponentActivity() {
             voiceRecognizerLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
             voiceTargetBotId = null
+            voiceMentionPrefix = null
             viewModel.onExternalInputFinished()
             Toast.makeText(
                 this,
@@ -231,13 +247,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun launchSystemKeyboard() {
+    private fun launchSystemKeyboard(mentionPrefix: String? = null) {
         val activeBot = viewModel.uiState.value.activeBot
         keyboardTargetBotId = activeBot.id
+        keyboardMentionPrefix = mentionPrefix?.trim()?.ifBlank { null }
+        val promptTarget = keyboardMentionPrefix ?: activeBot.name
         viewModel.onExternalInputLaunched()
         val remoteInputs = listOf(
             RemoteInput.Builder(REMOTE_INPUT_KEY)
-                .setLabel("Pesan untuk ${activeBot.name}")
+                .setLabel("Pesan untuk $promptTarget")
                 .build()
         )
         val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
@@ -246,6 +264,7 @@ class MainActivity : ComponentActivity() {
             remoteInputLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
             keyboardTargetBotId = null
+            keyboardMentionPrefix = null
             viewModel.onExternalInputFinished()
             Toast.makeText(
                 this,
@@ -261,5 +280,7 @@ class MainActivity : ComponentActivity() {
         private const val REMOTE_INPUT_KEY = "orca_wear_keyboard_input"
         private const val KEY_VOICE_TARGET_BOT_ID = "voice_target_bot_id"
         private const val KEY_KEYBOARD_TARGET_BOT_ID = "keyboard_target_bot_id"
+        private const val KEY_VOICE_MENTION_PREFIX = "voice_mention_prefix"
+        private const val KEY_KEYBOARD_MENTION_PREFIX = "keyboard_mention_prefix"
     }
 }

@@ -75,7 +75,8 @@ Body fields (JSON object, bounded by `MAX_BODY_BYTES`):
 | `bot` | no | bot id — defaults `title` to its `display_name` and applies its `max_reply_chars` / `max_reply_chunks` / `preserve_inline_markdown` / `chunk_delay_sec`; auth then uses that bot's token rule |
 | `title` | no | ntfy `Title` override; falls back to the bot display name or `"Orca"` |
 | `actions` | no | list of `{id, label, payload, style}` action dicts, merged with extracted markers, capped at 3 |
-| `tags` | no | list of ntfy tags; `needs-attention` is added automatically when actions are present |
+| `tags` | no | list of ntfy tags; `needs-attention` is added automatically when actions are present; `sender:<Name>` is added automatically when `sender` is supplied |
+| `sender` / `sender_name` / `senderName` | no | optional speaker attribution (especially for group chats): resolves member `id` → display `name` when targeting a group bot, attaches `Tags: sender:<Name>` to every chunk, and prefixes `**<Name>:** ` if not already prefixed |
 | `priority` | no | ntfy priority 1..5 (out-of-range values are ignored) |
 
 Responses: `200 {"ok": true, "chunks": <n>}` on success, `400` for a missing/blank
@@ -142,12 +143,13 @@ Returns `200 {"ok": true, "config": {...}}` with a watch-ready `AppConfig` paylo
 `ntfyToken` is populated only from `client_config.ntfy_token` (when non-empty) or
 top-level `client_ntfy_token`; otherwise it is `""` so the watch keeps its own
 read-only subscribe token. When derived from `config.bots`, only `display_name`,
-`host`, `accent_hex`, `public_webhook_url`, and `quick_replies` → `quickReplies`
-are mapped — `webhookToken` is always `""` and server-only fields like
-`argv`/`command`/`orca_bin` never leave the host. Explicit `client_config.bots`
-entries may include `webhookToken` values; over HTTP, callers authenticated only
-with a per-bot token never receive sibling bots' tokens (only the global
-`webhook_token` receives the full list).
+`host`, `accent_hex`, `public_webhook_url`, `quick_replies` → `quickReplies`, and
+(for group bots) `isGroup: true`, `members` (`id`, `name`, optional `accentColor`),
+and `defaultMember` are mapped — `webhookToken` is always `""` and server-only
+fields like `session_id`/`argv`/`command`/`orca_bin` never leave the host. Explicit
+`client_config.bots` entries may include `webhookToken` values; over HTTP, callers
+authenticated only with a per-bot token never receive sibling bots' tokens (only
+the global `webhook_token` receives the full list).
 `ntfyBaseUrl`/`ntfyTopic` come from `client_config.*` first, then top-level.
 
 ### Optional built-in watcher + gate resolve
@@ -277,6 +279,52 @@ orca agent read <sessionId> --json     # latest assistant message = reply
   "orca_bin": "orca"
 }
 ```
+
+### `group` (Orca bot group chats)
+
+Configure a multi-member group chat by setting `"kind": "group"` (or
+`"is_group": true`) with a `members` list:
+
+```json
+"assembit": {
+  "display_name": "Assembit",
+  "kind": "group",
+  "token": "change-me-group-token",
+  "accent_hex": "#A78BFA",
+  "public_webhook_url": "https://bridge.example.com/webhook",
+  "default_member": "tiko",
+  "poll_interval_seconds": 15,
+  "preserve_inline_markdown": true,
+  "members": [
+    {
+      "id": "tiko",
+      "name": "Tiko",
+      "session_id": "bot-group-member-...",
+      "accent_color": "#38BDF8"
+    },
+    {
+      "id": "pixa",
+      "name": "Pixa",
+      "session_id": "bot-group-member-...",
+      "accent_color": "#F472B6"
+    }
+  ]
+}
+```
+
+- **Outgoing routing (`@mention` + `@all` + default member):**
+  - `@<member_id>` or `@<member_name>` (leading or inline, case-insensitive) dispatches
+    to the mentioned member(s); email addresses like `user@pixa.com` are ignored.
+  - `@all` dispatches to all members in parallel.
+  - Messages without a matching mention route to `default_member` (or the first member).
+- **ntfy wire format:** replies publish with `Title: <display_name>`,
+  `Tags: sender:<MemberName>`, and body prefixed with `**<MemberName>:** <text>`
+  so both the Wear OS app (speaker labels) and plain ntfy clients render cleanly.
+- **Optional group member poller (`poll_interval_seconds > 0`):** runs in a
+  background daemon thread, periodically polling `orca agent read` on member
+  sessions to catch autonomous group replies initiated outside the watch. Seeds
+  last-seen message fingerprints on startup (zero history spam) and deduplicates
+  against direct watch-triggered turns so replies never double-post.
 
 ### `command`
 

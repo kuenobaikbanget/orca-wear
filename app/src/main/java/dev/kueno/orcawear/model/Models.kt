@@ -4,17 +4,37 @@ import androidx.compose.runtime.Immutable
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 
+@OptIn(ExperimentalSerializationApi::class)
+@Immutable
+@Serializable
+data class GroupMember(
+    val id: String,
+    val name: String,
+    @JsonNames("accentHex")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val accentColor: String? = null
+)
+
+@OptIn(ExperimentalSerializationApi::class)
 @Immutable
 @Serializable
 data class BotConfig(
     val id: String,
     val name: String,
     val host: String = "",
+    @JsonNames("accentColor")
     val accentHex: String = "#38BDF8",
     val webhookUrl: String = "",
     val webhookToken: String = "",
-    val quickReplies: List<String> = emptyList()
+    val quickReplies: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val isGroup: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val members: List<GroupMember> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val defaultMember: String? = null
 )
 
 @Immutable
@@ -90,7 +110,9 @@ data class ChatMessage(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val actionId: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val actionPayload: String? = null
+    val actionPayload: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val senderName: String? = null
 )
 
 @Immutable

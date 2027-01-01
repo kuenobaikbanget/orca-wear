@@ -38,7 +38,8 @@ sealed class BridgeConfigSyncResult {
         val config: AppConfig,
         val explicitQuickReplyBotIds: Set<String>? = null,
         val explicitAccentBotIds: Set<String>? = null,
-        val explicitNtfyBaseUrl: Boolean? = null
+        val explicitNtfyBaseUrl: Boolean? = null,
+        val explicitGroupBotIds: Set<String>? = null
     ) : BridgeConfigSyncResult()
     data object DemoMode : BridgeConfigSyncResult()
     data class Failure(val reason: String) : BridgeConfigSyncResult()
@@ -139,7 +140,8 @@ class BridgeClient(
                             config = ConfigLoader.normalizeConfig(config),
                             explicitQuickReplyBotIds = explicitFields.quickReplyBotIds,
                             explicitAccentBotIds = explicitFields.accentBotIds,
-                            explicitNtfyBaseUrl = explicitFields.hasNtfyBaseUrl
+                            explicitNtfyBaseUrl = explicitFields.hasNtfyBaseUrl,
+                            explicitGroupBotIds = explicitFields.groupBotIds
                         )
                     } else {
                         BridgeConfigSyncResult.Failure("Respons config tidak valid")
@@ -166,7 +168,8 @@ class BridgeClient(
     private data class ExplicitConfigFields(
         val quickReplyBotIds: Set<String>?,
         val accentBotIds: Set<String>?,
-        val hasNtfyBaseUrl: Boolean?
+        val hasNtfyBaseUrl: Boolean?,
+        val groupBotIds: Set<String>?
     )
 
     private fun extractExplicitConfigFields(rawBody: String): ExplicitConfigFields {
@@ -174,15 +177,16 @@ class BridgeClient(
             val configObj = json.parseToJsonElement(rawBody)
                 .jsonObject["config"]
                 ?.jsonObject
-                ?: return@runCatching ExplicitConfigFields(null, null, null)
+                ?: return@runCatching ExplicitConfigFields(null, null, null, null)
             val baseUrlPrim = configObj["ntfyBaseUrl"] as? JsonPrimitive
             val hasNtfyBaseUrl = baseUrlPrim != null &&
                 baseUrlPrim.isString &&
                 baseUrlPrim.content.trim().isNotEmpty()
             val bots = configObj["bots"] as? JsonArray
-                ?: return@runCatching ExplicitConfigFields(null, null, hasNtfyBaseUrl)
+                ?: return@runCatching ExplicitConfigFields(null, null, hasNtfyBaseUrl, null)
             val quickIds = mutableSetOf<String>()
             val accentIds = mutableSetOf<String>()
+            val groupIds = mutableSetOf<String>()
             for (element in bots) {
                 val obj = element as? JsonObject ?: continue
                 val idPrim = obj["id"] as? JsonPrimitive
@@ -195,13 +199,17 @@ class BridgeClient(
                 if (obj["quickReplies"] is JsonArray) {
                     quickIds.add(id)
                 }
-                val accentPrim = obj["accentHex"] as? JsonPrimitive
+                val accentPrim = (obj["accentHex"] as? JsonPrimitive)
+                    ?: (obj["accentColor"] as? JsonPrimitive)
                 if (accentPrim != null && accentPrim.isString && accentPrim.content.trim().isNotEmpty()) {
                     accentIds.add(id)
                 }
+                if ("isGroup" in obj) {
+                    groupIds.add(id)
+                }
             }
-            ExplicitConfigFields(quickIds.toSet(), accentIds.toSet(), hasNtfyBaseUrl)
-        }.getOrDefault(ExplicitConfigFields(null, null, null))
+            ExplicitConfigFields(quickIds.toSet(), accentIds.toSet(), hasNtfyBaseUrl, groupIds.toSet())
+        }.getOrDefault(ExplicitConfigFields(null, null, null, null))
     }
 
     companion object {

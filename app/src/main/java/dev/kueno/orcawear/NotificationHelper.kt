@@ -105,12 +105,13 @@ object NotificationHelper {
      */
     internal fun previewText(message: ChatMessage): String {
         val text = message.text.trim()
-        if (text.isNotEmpty()) return text
-        return if (message.imageUrl != null) {
-            "📷 Gambar"
-        } else {
-            "📎 ${message.attachmentName ?: "Lampiran"}"
+        val body = when {
+            text.isNotEmpty() -> text
+            message.imageUrl != null -> "📷 Gambar"
+            else -> "📎 ${message.attachmentName ?: "Lampiran"}"
         }
+        val sender = message.senderName?.trim().orEmpty()
+        return if (sender.isNotEmpty()) "$sender: $body" else body
     }
 
     fun cancelReplyNotification(context: Context, botId: String) {

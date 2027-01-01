@@ -3002,5 +3002,576 @@ class GateResolveTest(unittest.TestCase):
                 server.server_close()
 
 
+# ---------------------------------------------------------------------------
+# Group chat support: config validation, @mention routing, poller, /notify,
+# and /client-config
+# ---------------------------------------------------------------------------
+
+def make_group_bot_cfg(
+    tiko_session="bot-group-member-tiko",
+    pixa_session="bot-group-member-pixa",
+    orca_bin="orca",
+    poll_interval_seconds=0,
+    **overrides
+):
+    cfg = {
+        "display_name": "Assembit",
+        "kind": "group",
+        "token": "assembit-secret",
+        "accent_hex": "#A78BFA",
+        "public_webhook_url": "https://bridge.example.com/webhook",
+        "default_member": "tiko",
+        "poll_interval_seconds": poll_interval_seconds,
+        "orca_bin": orca_bin,
+        "members": [
+            {
+                "id": "tiko",
+                "name": "Tiko",
+                "session_id": tiko_session,
+                "accent_color": "#38BDF8",
+            },
+            {
+                "id": "pixa",
+                "name": "Pixa",
+                "session_id": pixa_session,
+                "accent_color": "#F472B6",
+            },
+        ],
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+class GroupConfigAndRoutingTest(unittest.TestCase):
+
+    def test_is_group_bot_detection(self):
+        self.assertTrue(bridge.is_group_bot({"kind": "group"}))
+        self.assertTrue(bridge.is_group_bot({"kind": "GROUP"}))
+        self.assertTrue(bridge.is_group_bot({"mode": "group"}))
+        self.assertTrue(bridge.is_group_bot({"is_group": True}))
+        self.assertTrue(bridge.is_group_bot({"isGroup": True}))
+        self.assertFalse(bridge.is_group_bot({"mode": "orca_agent"}))
+        self.assertFalse(bridge.is_group_bot({"mode": "command"}))
+        self.assertFalse(bridge.is_group_bot({}))
+        self.assertFalse(bridge.is_group_bot(None))
+
+    def test_validate_group_config_accepts_valid_and_rejects_invalid(self):
+        valid = make_group_bot_cfg(poll_interval_seconds=15)
+        members = bridge.validate_group_config(valid)
+        self.assertEqual(["tiko", "pixa"], [m["id"] for m in members])
+
+        with self.assertRaises(ValueError):
+            bridge.validate_group_config("not-a-dict")
+        with self.assertRaises(ValueError):
+            bridge.validate_group_config({"kind": "group", "members": []})
+        with self.assertRaises(ValueError):
+            bridge.validate_group_config({"kind": "group", "members": [{"name": "Tiko", "session_id": "s1"}]})
+        with self.assertRaises(ValueError):
+            bridge.validate_group_config({
+                "kind": "group",
+                "members": [
+                    {"id": "tiko", "session_id": "s1"},
+                    {"id": "TIKO", "session_id": "s2"},
+                ],
+            })
+        with self.assertRaises(ValueError):
+            bridge.validate_group_config({
+                "kind": "group",
+                "members": [{"id": "tiko", "name": "Tiko"}],
+            })
+        with self.assertRaises(ValueError):
+            bridge.validate_group_config(make_group_bot_cfg(default_member="ghost"))
+        with self.assertRaises(ValueError):
+            bridge.validate_group_config(make_group_bot_cfg(poll_interval_seconds=-5))
+        with self.assertRaises(ValueError):
+            bridge.validate_group_config(make_group_bot_cfg(poll_interval_seconds=True))
+
+    def test_resolve_group_targets_default_single_multi_all_and_emails(self):
+        group_cfg = make_group_bot_cfg()
+
+        # No mention -> default_member (tiko)
+        targets = bridge.resolve_group_targets("Status sprint hari ini?", group_cfg)
+        self.assertEqual(["tiko"], [m["id"] for m in targets])
+
+        # Leading @pixa (case-insensitive)
+        targets = bridge.resolve_group_targets("@Pixa cek render video", group_cfg)
+        self.assertEqual(["pixa"], [m["id"] for m in targets])
+
+        # Inline @pixa
+        targets = bridge.resolve_group_targets("tolong @pixa kirim preview", group_cfg)
+        self.assertEqual(["pixa"], [m["id"] for m in targets])
+
+        # Multiple specific mentions (order preserved, deduplicated)
+        targets = bridge.resolve_group_targets("@pixa dan @tiko lalu @pixa", group_cfg)
+        self.assertEqual(["pixa", "tiko"], [m["id"] for m in targets])
+
+        # @all targets every member in configured order
+        targets = bridge.resolve_group_targets("Halo @ALL update ya", group_cfg)
+        self.assertEqual(["tiko", "pixa"], [m["id"] for m in targets])
+
+        # Email address must NOT falsely trigger @pixa
+        targets = bridge.resolve_group_targets("kirim ke user@pixa.com", group_cfg)
+        self.assertEqual(["tiko"], [m["id"] for m in targets])
+
+        # Unknown mention falls back to default_member
+        targets = bridge.resolve_group_targets("@nobody cek ini", group_cfg)
+        self.assertEqual(["tiko"], [m["id"] for m in targets])
+
+        # No default_member configured -> first member wins
+        no_default = make_group_bot_cfg(default_member="")
+        targets = bridge.resolve_group_targets("halo", no_default)
+        self.assertEqual(["tiko"], [m["id"] for m in targets])
+
+
+class GroupWebhookEndToEndTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        MockNtfyHandler.reset()
+        cls.ntfy_server, cls.ntfy_port = start_server(MockNtfyHandler)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ntfy_server.shutdown()
+        cls.ntfy_server.server_close()
+
+    def setUp(self):
+        MockNtfyHandler.reset()
+
+    def _make_fake_group_orca(self, tmp):
+        log_path = os.path.join(tmp, "group_orca.log")
+        script = "\n".join([
+            "import json, sys",
+            "args = sys.argv[1:]",
+            "with open(%r, 'a', encoding='utf-8') as f:" % log_path,
+            "    f.write(json.dumps(args) + '\\n')",
+            "if args[:2] == ['agent', 'send']:",
+            "    session_id = args[2]",
+            "    print(json.dumps({'ok': True, 'result': {'requestId': 'req-' + session_id}}))",
+            "elif args[:2] == ['agent', 'wait']:",
+            "    print(json.dumps({'ok': True}))",
+            "elif args[:2] == ['agent', 'read']:",
+            "    session_id = args[2]",
+            "    if 'tiko' in session_id:",
+            "        reply = 'Backend siap deploy!'",
+            "    elif 'pixa' in session_id:",
+            "        reply = '**Pixa:** Render selesai 1080p!'",
+            "    else:",
+            "        reply = 'Unknown session'",
+            "    print(json.dumps({'ok': True, 'result': {'entries': [",
+            "        {'id': 'msg-' + session_id, 'kind': 'message', 'role': 'assistant', 'text': reply}",
+            "    ]}}))",
+            "else:",
+            "    sys.exit(1)",
+        ])
+        return write_fake_orca(tmp, script), log_path
+
+    def test_default_member_and_mention_and_all_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_orca, _ = self._make_fake_group_orca(tmp)
+            config = make_config(self.ntfy_port)
+            config["bots"]["assembit"] = make_group_bot_cfg(orca_bin=fake_orca)
+            server, port = start_server(bridge.BridgeHandler, config)
+            base = "http://127.0.0.1:%d" % port
+            try:
+                # 1. No mention -> default member (Tiko)
+                status, _ = http_post(
+                    base + "/webhook",
+                    {"bot": "assembit", "via": "voice", "text": "Status?"},
+                    token="assembit-secret",
+                )
+                self.assertEqual(202, status)
+                self.assertTrue(MockNtfyHandler.event.wait(timeout=15))
+                msg = MockNtfyHandler.received[-1]
+                self.assertEqual("Assembit", msg["title"])
+                self.assertEqual("sender:Tiko", msg["headers"].get("Tags"))
+                self.assertEqual("**Tiko:** Backend siap deploy!", msg["body"])
+
+                # 2. @pixa mention -> Pixa (and no double-prefix since reply already had **Pixa:**)
+                MockNtfyHandler.reset()
+                status, _ = http_post(
+                    base + "/webhook",
+                    {"bot": "assembit", "via": "keyboard", "text": "@pixa gimana render?"},
+                    token="assembit-secret",
+                )
+                self.assertEqual(202, status)
+                self.assertTrue(MockNtfyHandler.event.wait(timeout=15))
+                msg = MockNtfyHandler.received[-1]
+                self.assertEqual("Assembit", msg["title"])
+                self.assertEqual("sender:Pixa", msg["headers"].get("Tags"))
+                self.assertEqual("**Pixa:** Render selesai 1080p!", msg["body"])
+
+                # 3. @all -> dispatches to BOTH Tiko and Pixa
+                MockNtfyHandler.reset()
+                status, _ = http_post(
+                    base + "/webhook",
+                    {"bot": "assembit", "via": "keyboard", "text": "@all lapor status"},
+                    token="assembit-secret",
+                )
+                self.assertEqual(202, status)
+                deadline = time.monotonic() + 15
+                while len(MockNtfyHandler.received) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(2, len(MockNtfyHandler.received))
+                by_tag = {m["headers"].get("Tags"): m for m in MockNtfyHandler.received}
+                self.assertIn("sender:Tiko", by_tag)
+                self.assertIn("sender:Pixa", by_tag)
+                self.assertEqual("Assembit", by_tag["sender:Tiko"]["title"])
+                self.assertEqual("**Tiko:** Backend siap deploy!", by_tag["sender:Tiko"]["body"])
+                self.assertEqual("**Pixa:** Render selesai 1080p!", by_tag["sender:Pixa"]["body"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_group_multichunk_and_actions_tag_every_chunk(self):
+        long_script = [
+            sys.executable, "-c",
+            "print('word ' * 120 + '\\n[action:OK|ok|primary]')",
+        ]
+        config = make_config(self.ntfy_port)
+        config["bots"]["assembit"] = {
+            "display_name": "Assembit",
+            "kind": "group",
+            "max_reply_chars": 200,
+            "max_reply_chunks": 6,
+            "chunk_delay_sec": 0,
+            "members": [
+                {"id": "tiko", "name": "Tiko", "mode": "command", "argv": long_script},
+            ],
+        }
+        bridge.process_webhook(config, {"bot": "assembit", "via": "keyboard", "text": "status"})
+        self.assertGreater(len(MockNtfyHandler.received), 1)
+        for index, msg in enumerate(MockNtfyHandler.received):
+            self.assertEqual("Assembit", msg["title"])
+            self.assertTrue(msg["body"].startswith("**Tiko:** "))
+            self.assertLessEqual(len(msg["body"]), 200)
+            tags = msg["headers"].get("Tags") or ""
+            self.assertIn("sender:Tiko", tags)
+            if index == len(MockNtfyHandler.received) - 1:
+                self.assertIn("needs-attention", tags)
+                self.assertTrue(msg["headers"].get("Actions"))
+            else:
+                self.assertIsNone(msg["headers"].get("Actions"))
+
+    def test_group_command_member_env_and_partial_error_isolation(self):
+        ok_script = [
+            sys.executable, "-c",
+            "import os; print(os.environ.get('ORCA_GROUP_MEMBER_ID') + '/' + os.environ.get('ORCA_GROUP_MEMBER_NAME'))",
+        ]
+        fail_script = [
+            sys.executable, "-c",
+            "import sys; sys.stderr.write('render crashed'); sys.exit(2)",
+        ]
+        config = make_config(self.ntfy_port)
+        config["bots"]["assembit"] = {
+            "display_name": "Assembit",
+            "kind": "group",
+            "chunk_delay_sec": 0,
+            "members": [
+                {"id": "tiko", "name": "Tiko", "mode": "command", "argv": ok_script},
+                {"id": "pixa", "name": "Pixa", "mode": "command", "argv": fail_script},
+            ],
+        }
+        bridge.process_webhook(config, {"bot": "assembit", "via": "voice", "text": "@all cek"})
+        self.assertEqual(2, len(MockNtfyHandler.received))
+        by_tag = {m["headers"].get("Tags"): m["body"] for m in MockNtfyHandler.received}
+        self.assertEqual("**Tiko:** tiko/Tiko", by_tag["sender:Tiko"])
+        self.assertTrue(by_tag["sender:Pixa"].startswith("**Pixa:** Error:"))
+
+
+class GroupMemberPollerTest(unittest.TestCase):
+
+    def _make_poller_config(self, poll_interval=15):
+        return {
+            "ntfy_base_url": "http://127.0.0.1:9999",
+            "ntfy_topic": "test-topic",
+            "chunk_delay_sec": 0,
+            "bots": {
+                "assembit": make_group_bot_cfg(poll_interval_seconds=poll_interval),
+            },
+        }
+
+    def test_has_pollable_groups(self):
+        self.assertFalse(bridge.has_pollable_groups(self._make_poller_config(poll_interval=0)))
+        self.assertTrue(bridge.has_pollable_groups(self._make_poller_config(poll_interval=10)))
+
+    def test_startup_seeding_does_not_spam_and_new_message_publishes(self):
+        history = {
+            "tiko": [("m1", "Old tiko message"), ("m1", "Old tiko message")],
+            "pixa": [("p1", "Old pixa message"), ("p2", "Render baru selesai!")],
+        }
+        indices = {"tiko": 0, "pixa": 0}
+        published = []
+
+        def reader(config, bot_id, bot_cfg, member):
+            mid = member["id"]
+            seq = history[mid]
+            idx = min(indices[mid], len(seq) - 1)
+            indices[mid] += 1
+            return seq[idx]
+
+        def publisher(title, message, actions=None, tags=None, priority=None):
+            published.append({
+                "title": title, "message": message, "tags": tags, "actions": actions,
+            })
+
+        poller = bridge.GroupMemberPoller(
+            self._make_poller_config(poll_interval=10),
+            reader=reader,
+            publisher=publisher,
+        )
+
+        # First poll: seeds baseline only, zero publishes
+        events1 = poller.poll_once(now=100.0)
+        self.assertEqual([], events1)
+        self.assertEqual([], published)
+
+        # Too early (before interval elapsed): skipped
+        events_early = poller.poll_once(now=105.0)
+        self.assertEqual([], events_early)
+        self.assertEqual([], published)
+
+        # Next due poll: Pixa has a genuinely new message, Tiko unchanged
+        events2 = poller.poll_once(now=111.0)
+        self.assertEqual(1, len(events2))
+        self.assertEqual("Pixa", events2[0]["sender"])
+        self.assertEqual(1, len(published))
+        self.assertEqual("Assembit", published[0]["title"])
+        self.assertEqual(["sender:Pixa"], published[0]["tags"])
+        self.assertEqual("**Pixa:** Render baru selesai!", published[0]["message"])
+
+    def test_deduplicates_watch_triggered_direct_reply_and_respects_in_flight(self):
+        current = {
+            "tiko": ("m1", "Initial"),
+            "pixa": ("p1", "Initial pixa"),
+        }
+        published = []
+
+        def reader(config, bot_id, bot_cfg, member):
+            return current[member["id"]]
+
+        def publisher(title, message, actions=None, tags=None, priority=None):
+            published.append({"title": title, "message": message, "tags": tags})
+
+        poller = bridge.GroupMemberPoller(
+            self._make_poller_config(poll_interval=10),
+            reader=reader,
+            publisher=publisher,
+        )
+        # Seed baseline
+        self.assertEqual([], poller.poll_once(force=True))
+
+        # Watch triggers a turn on Tiko; while in-flight, poller skips Tiko
+        poller.begin_turn("assembit", "tiko")
+        current["tiko"] = ("m2", "Direct reply from Tiko")
+        self.assertEqual([], poller.poll_once(force=True))
+        self.assertEqual([], published)
+
+        # Direct turn records its published reply and finishes
+        poller.record_direct_reply("assembit", "tiko", "Direct reply from Tiko")
+        poller.end_turn("assembit", "tiko")
+
+        # Next poll sees ("m2", "Direct reply from Tiko") -> deduplicated!
+        self.assertEqual([], poller.poll_once(force=True))
+        self.assertEqual([], published)
+
+        # Subsequent autonomous reply from Tiko -> published!
+        current["tiko"] = ("m3", "Follow-up otonom dari Tiko")
+        events = poller.poll_once(force=True)
+        self.assertEqual(1, len(events))
+        self.assertEqual("**Tiko:** Follow-up otonom dari Tiko", published[-1]["message"])
+
+    def test_transient_cli_error_before_and_after_seeding_is_safe(self):
+        calls = {"tiko": 0}
+        published = []
+
+        def reader(config, bot_id, bot_cfg, member):
+            if member["id"] == "pixa":
+                return None
+            calls["tiko"] += 1
+            if calls["tiko"] == 1:
+                raise RuntimeError("orca cli timeout")
+            if calls["tiko"] == 2:
+                return ("m1", "Old history before start")
+            if calls["tiko"] == 3:
+                raise RuntimeError("transient network hiccup")
+            return ("m2", "Brand new update")
+
+        def publisher(title, message, actions=None, tags=None, priority=None):
+            published.append(message)
+
+        poller = bridge.GroupMemberPoller(
+            self._make_poller_config(poll_interval=5),
+            reader=reader,
+            publisher=publisher,
+        )
+        # Tick 1: CLI error before seeding -> stays unseeded, no crash
+        self.assertEqual([], poller.poll_once(force=True))
+        # Tick 2: First successful read -> seeds baseline, no old-history spam
+        self.assertEqual([], poller.poll_once(force=True))
+        # Tick 3: Transient error after seeding -> no crash, keeps baseline
+        self.assertEqual([], poller.poll_once(force=True))
+        # Tick 4: Genuine new message -> published
+        events = poller.poll_once(force=True)
+        self.assertEqual(1, len(events))
+        self.assertEqual(["**Tiko:** Brand new update"], published)
+
+    def test_poller_start_stop_and_end_to_end_webhook_dedupe(self):
+        MockNtfyHandler.reset()
+        ntfy_server, ntfy_port = start_server(MockNtfyHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                reply_file = os.path.join(tmp, "tiko_reply.txt")
+                with open(reply_file, "w", encoding="utf-8") as handle:
+                    handle.write("m0|Old baseline")
+                fake_orca = write_fake_orca(tmp, "\n".join([
+                    "import json, sys",
+                    "args = sys.argv[1:]",
+                    "if args[:2] == ['agent', 'send']:",
+                    "    with open(%r, 'w', encoding='utf-8') as f:" % reply_file,
+                    "        f.write('m1|Balasan langsung watch')",
+                    "    print(json.dumps({'ok': True, 'result': {'requestId': 'req-1'}}))",
+                    "elif args[:2] == ['agent', 'wait']:",
+                    "    print(json.dumps({'ok': True}))",
+                    "elif args[:2] == ['agent', 'read']:",
+                    "    if 'tiko' in args[2]:",
+                    "        raw = open(%r, encoding='utf-8').read()" % reply_file,
+                    "        mid, txt = raw.split('|', 1)",
+                    "        print(json.dumps({'ok': True, 'result': {'entries': [{'id': mid, 'kind': 'message', 'role': 'assistant', 'text': txt}]}}))",
+                    "    else:",
+                    "        print(json.dumps({'ok': True, 'result': {'entries': []}}))",
+                ]))
+                config = make_config(ntfy_port)
+                config["bots"]["assembit"] = make_group_bot_cfg(
+                    orca_bin=fake_orca, poll_interval_seconds=60
+                )
+                poller = bridge.GroupMemberPoller(config)
+                # Seed baseline
+                self.assertEqual([], poller.poll_once(force=True))
+                self.assertEqual(0, len(MockNtfyHandler.received))
+
+                # Watch sends webhook with poller wired in
+                bridge.process_webhook(
+                    config,
+                    {"bot": "assembit", "via": "voice", "text": "halo"},
+                    group_poller=poller,
+                )
+                self.assertEqual(1, len(MockNtfyHandler.received))
+                self.assertEqual("**Tiko:** Balasan langsung watch", MockNtfyHandler.received[0]["body"])
+
+                # Poller runs right after -> MUST NOT double-post
+                self.assertEqual([], poller.poll_once(force=True))
+                self.assertEqual(1, len(MockNtfyHandler.received))
+
+                # Now an autonomous message appears -> poller publishes it
+                with open(reply_file, "w", encoding="utf-8") as handle:
+                    handle.write("m2|Update otonom dari Tiko")
+                events = poller.poll_once(force=True)
+                self.assertEqual(1, len(events))
+                self.assertEqual(2, len(MockNtfyHandler.received))
+                self.assertEqual("**Tiko:** Update otonom dari Tiko", MockNtfyHandler.received[1]["body"])
+
+                # Daemon start/stop lifecycle
+                poller.start()
+                self.assertTrue(poller._thread.is_alive())
+                poller.stop()
+                poller._thread.join(timeout=6)
+                self.assertFalse(poller._thread.is_alive())
+        finally:
+            ntfy_server.shutdown()
+            ntfy_server.server_close()
+
+
+class GroupNotifyAndClientConfigTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        MockNtfyHandler.reset()
+        cls.ntfy_server, cls.ntfy_port = start_server(MockNtfyHandler)
+        cls.config = make_config(cls.ntfy_port)
+        cls.config["bots"]["assembit"] = make_group_bot_cfg()
+        cls.server, cls.port = start_server(bridge.BridgeHandler, cls.config)
+        cls.base = "http://127.0.0.1:%d" % cls.port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.ntfy_server.shutdown()
+        cls.ntfy_server.server_close()
+
+    def setUp(self):
+        MockNtfyHandler.reset()
+
+    def test_notify_with_sender_variants_and_no_double_prefix(self):
+        for key, sender_val, text_val, expected_tag, expected_body in (
+            ("sender", "tiko", "Build hijau!", "sender:Tiko", "**Tiko:** Build hijau!"),
+            ("sender_name", "Pixa", "**Pixa:** Render selesai", "sender:Pixa", "**Pixa:** Render selesai"),
+            ("senderName", "pixa", "Pixa: Preview siap", "sender:Pixa", "**Pixa:** Preview siap"),
+        ):
+            MockNtfyHandler.reset()
+            status, body = http_post(
+                self.base + "/notify",
+                {"bot": "assembit", key: sender_val, "text": text_val, "tags": ["ci"]},
+                token="assembit-secret",
+            )
+            self.assertEqual(200, status)
+            self.assertEqual(1, body["chunks"])
+            msg = MockNtfyHandler.received[-1]
+            self.assertEqual("Assembit", msg["title"])
+            self.assertEqual(expected_body, msg["body"])
+            self.assertEqual(expected_tag + ", ci", msg["headers"].get("Tags"))
+
+    def test_notify_sanitizes_sender_commas_and_rejects_non_string_sender(self):
+        status, _ = http_post(
+            self.base + "/notify",
+            {"bot": "assembit", "sender": "Tiko, Lead\nBot", "text": "Halo"},
+            token="global-secret",
+        )
+        self.assertEqual(200, status)
+        msg = MockNtfyHandler.received[-1]
+        self.assertEqual("sender:Tiko Lead Bot", msg["headers"].get("Tags"))
+        self.assertEqual("**Tiko Lead Bot:** Halo", msg["body"])
+
+        status, body = http_post(
+            self.base + "/notify",
+            {"bot": "assembit", "sender": 123, "text": "Halo"},
+            token="global-secret",
+        )
+        self.assertEqual(400, status)
+        self.assertFalse(body["ok"])
+
+    def test_client_config_exposes_group_fields_and_hides_server_secrets(self):
+        req = urllib.request.Request(self.base + "/client-config", method="GET")
+        req.add_header("Authorization", "Bearer global-secret")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            status = resp.status
+            body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(200, status)
+        bots_by_id = {b["id"]: b for b in body["config"]["bots"]}
+
+        # 1-to-1 bots remain unchanged (no group fields)
+        cola = bots_by_id["cola"]
+        self.assertNotIn("isGroup", cola)
+        self.assertNotIn("members", cola)
+        self.assertNotIn("defaultMember", cola)
+
+        # Group bot includes contract fields and strips server-only session_id/orca_bin
+        assembit = bots_by_id["assembit"]
+        self.assertTrue(assembit["isGroup"])
+        self.assertEqual("tiko", assembit["defaultMember"])
+        self.assertEqual(
+            [
+                {"id": "tiko", "name": "Tiko", "accentColor": "#38BDF8"},
+                {"id": "pixa", "name": "Pixa", "accentColor": "#F472B6"},
+            ],
+            assembit["members"],
+        )
+        serialized = json.dumps(assembit)
+        self.assertNotIn("session_id", serialized)
+        self.assertNotIn("bot-group-member", serialized)
+        self.assertNotIn("orca_bin", serialized)
+
+
 if __name__ == "__main__":
     unittest.main()

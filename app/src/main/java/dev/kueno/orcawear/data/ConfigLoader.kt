@@ -3,6 +3,7 @@ package dev.kueno.orcawear.data
 import android.content.Context
 import dev.kueno.orcawear.model.AppConfig
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.GroupMember
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.InputStream
@@ -145,6 +146,8 @@ object ConfigLoader {
         val normalizedBots = decoded.bots
             .filter { it.id.isNotBlank() && it.name.isNotBlank() }
             .map { bot ->
+                val normalizedMembers = normalizeGroupMembers(bot.members)
+                val normalizedDefaultMember = bot.defaultMember?.trim()?.ifBlank { null }
                 bot.copy(
                     id = bot.id.trim(),
                     name = bot.name.trim(),
@@ -152,7 +155,10 @@ object ConfigLoader {
                     accentHex = bot.accentHex.trim().ifBlank { "#38BDF8" },
                     webhookUrl = bot.webhookUrl.trim(),
                     webhookToken = bot.webhookToken.trim(),
-                    quickReplies = normalizeQuickReplies(bot.quickReplies)
+                    quickReplies = normalizeQuickReplies(bot.quickReplies),
+                    isGroup = bot.isGroup,
+                    members = normalizedMembers,
+                    defaultMember = normalizedDefaultMember
                 )
             }
         return decoded.copy(
@@ -186,7 +192,8 @@ object ConfigLoader {
         synced: AppConfig,
         explicitQuickReplyBotIds: Set<String>? = null,
         explicitAccentBotIds: Set<String>? = null,
-        explicitNtfyBaseUrl: Boolean? = null
+        explicitNtfyBaseUrl: Boolean? = null,
+        explicitGroupBotIds: Set<String>? = null
     ): AppConfig {
         val rawAccentById = synced.bots
             .filter { it.id.isNotBlank() }
@@ -210,6 +217,22 @@ object ConfigLoader {
                     }
                     val hasExplicitQuickReplies = explicitQuickReplyBotIds == null ||
                         lowerId in explicitQuickReplyBotIds
+                    val hasExplicitGroup = if (explicitGroupBotIds != null) {
+                        lowerId in explicitGroupBotIds
+                    } else {
+                        syncedBot.isGroup || syncedBot.members.isNotEmpty()
+                    }
+                    val mergedIsGroup = if (hasExplicitGroup) syncedBot.isGroup else existing.isGroup
+                    val mergedMembers = when {
+                        syncedBot.members.isNotEmpty() -> syncedBot.members
+                        mergedIsGroup -> existing.members
+                        else -> emptyList()
+                    }
+                    val mergedDefaultMember = when {
+                        !syncedBot.defaultMember.isNullOrBlank() -> syncedBot.defaultMember
+                        mergedIsGroup -> existing.defaultMember
+                        else -> null
+                    }
                     syncedBot.copy(
                         host = if (syncedBot.host.isBlank()) {
                             existing.host
@@ -235,7 +258,10 @@ object ConfigLoader {
                             syncedBot.quickReplies
                         } else {
                             existing.quickReplies
-                        }
+                        },
+                        isGroup = mergedIsGroup,
+                        members = mergedMembers,
+                        defaultMember = mergedDefaultMember
                     )
                 }
             }
@@ -311,5 +337,24 @@ object ConfigLoader {
             .distinct()
             .take(MAX_QUICK_REPLIES)
             .toList()
+    }
+
+    /**
+     * Normalizes group member definitions: trims id/name/accentColor, drops
+     * blank ids, falls back blank names to id, and deduplicates by lowercase id.
+     */
+    fun normalizeGroupMembers(raw: List<GroupMember>): List<GroupMember> {
+        val seen = mutableSetOf<String>()
+        val result = mutableListOf<GroupMember>()
+        for (member in raw) {
+            val id = member.id.trim()
+            if (id.isEmpty()) continue
+            val key = id.lowercase()
+            if (!seen.add(key)) continue
+            val name = member.name.trim().ifBlank { id }
+            val accent = member.accentColor?.trim()?.ifBlank { null }
+            result.add(GroupMember(id = id, name = name, accentColor = accent))
+        }
+        return result
     }
 }

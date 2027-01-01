@@ -4,8 +4,10 @@ import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.data.ConfigSource
 import dev.kueno.orcawear.model.AppConfig
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.GroupMember
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -477,5 +479,132 @@ class ConfigLoaderTest {
         val target = File(blocker, "bots.local.json")
 
         assertFalse(ConfigLoader.saveConfigToFile(target, AppConfig()))
+    }
+
+    @Test
+    fun `parses and normalizes group bot json with members and defaultMember`() {
+        val config = ConfigLoader.parseConfig(
+            """
+            {
+              "ntfyBaseUrl": "https://ntfy.example",
+              "ntfyTopic": "my-topic",
+              "bots": [
+                {
+                  "id": "cola",
+                  "name": "Cola"
+                },
+                {
+                  "id": " assembit ",
+                  "name": " Assembit ",
+                  "accentColor": "#A78BFA",
+                  "isGroup": true,
+                  "defaultMember": " tiko ",
+                  "members": [
+                    { "id": " tiko ", "name": " Tiko ", "accentColor": " #38BDF8 " },
+                    { "id": "pixa", "name": "Pixa", "accentHex": "#F472B6" },
+                    { "id": "TIKO", "name": "Duplicate Tiko" },
+                    { "id": "  ", "name": "Blank ID" }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val cola = config.bots[0]
+        assertFalse(cola.isGroup)
+        assertTrue(cola.members.isEmpty())
+        assertNull(cola.defaultMember)
+
+        val group = config.bots[1]
+        assertEquals("assembit", group.id)
+        assertEquals("Assembit", group.name)
+        assertEquals("#A78BFA", group.accentHex)
+        assertTrue(group.isGroup)
+        assertEquals("tiko", group.defaultMember)
+        assertEquals(
+            listOf(
+                GroupMember(id = "tiko", name = "Tiko", accentColor = "#38BDF8"),
+                GroupMember(id = "pixa", name = "Pixa", accentColor = "#F472B6")
+            ),
+            group.members
+        )
+    }
+
+    @Test
+    fun `mergeSyncedConfig applies group metadata and preserves it when omitted by older bridge`() {
+        val currentGroup = BotConfig(
+            id = "assembit",
+            name = "Assembit",
+            webhookUrl = "https://bridge.example/webhook",
+            webhookToken = "tok",
+            isGroup = true,
+            members = listOf(GroupMember("tiko", "Tiko", "#38BDF8")),
+            defaultMember = "tiko"
+        )
+        val current = AppConfig(bots = listOf(currentGroup))
+
+        // Older bridge omits isGroup/members -> preserve existing group config.
+        val fromOlderBridge = AppConfig(
+            bots = listOf(BotConfig(id = "assembit", name = "Assembit"))
+        )
+        val preserved = ConfigLoader.mergeSyncedConfig(
+            current = current,
+            synced = fromOlderBridge,
+            explicitGroupBotIds = emptySet()
+        )
+        assertTrue(preserved.bots.single().isGroup)
+        assertEquals(currentGroup.members, preserved.bots.single().members)
+        assertEquals("tiko", preserved.bots.single().defaultMember)
+
+        // Newer bridge adds Pixa -> updates members cleanly.
+        val fromNewerBridge = AppConfig(
+            bots = listOf(
+                BotConfig(
+                    id = "assembit",
+                    name = "Assembit",
+                    isGroup = true,
+                    members = listOf(
+                        GroupMember("tiko", "Tiko", "#38BDF8"),
+                        GroupMember("pixa", "Pixa", "#F472B6")
+                    ),
+                    defaultMember = "pixa"
+                )
+            )
+        )
+        val updated = ConfigLoader.mergeSyncedConfig(
+            current = current,
+            synced = fromNewerBridge,
+            explicitGroupBotIds = setOf("assembit")
+        )
+        val mergedGroup = updated.bots.single()
+        assertTrue(mergedGroup.isGroup)
+        assertEquals(2, mergedGroup.members.size)
+        assertEquals("pixa", mergedGroup.defaultMember)
+        assertEquals("https://bridge.example/webhook", mergedGroup.webhookUrl)
+        assertEquals("tok", mergedGroup.webhookToken)
+    }
+
+    @Test
+    fun `saveConfigToFile round-trips group bots cleanly`() {
+        val file = File(tempFolder.root, "group-bots.local.json")
+        val config = AppConfig(
+            ntfyTopic = "topic-g",
+            bots = listOf(
+                BotConfig(
+                    id = "assembit",
+                    name = "Assembit",
+                    isGroup = true,
+                    members = listOf(
+                        GroupMember("tiko", "Tiko", "#38BDF8"),
+                        GroupMember("pixa", "Pixa", "#F472B6")
+                    ),
+                    defaultMember = "tiko"
+                )
+            )
+        )
+        assertTrue(ConfigLoader.saveConfigToFile(file, config))
+        val loaded = ConfigLoader.loadFromSources(externalFile = file, openAsset = { null })
+        assertEquals(config, loaded.config)
     }
 }

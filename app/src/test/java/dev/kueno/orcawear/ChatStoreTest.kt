@@ -585,4 +585,38 @@ class ChatStoreTest {
         assertFalse(rawJson.contains(""""actionId":null"""))
         assertFalse(rawJson.contains(""""actionPayload":null"""))
     }
+
+    @Test
+    fun `persists senderName for group messages and omits it when null`() {
+        val (file, store) = newStore()
+        store.appendMessage(
+            ChatMessage(
+                id = "g1",
+                botId = "assembit",
+                sender = MessageSender.BOT,
+                text = "Render selesai",
+                timestampMs = 7_000L,
+                externalId = "ext_g1",
+                senderName = "Pixa"
+            )
+        )
+        store.appendMessage(
+            ChatMessage(
+                id = "dm1",
+                botId = "cola",
+                sender = MessageSender.BOT,
+                text = "Halo",
+                timestampMs = 8_000L,
+                externalId = "ext_dm1"
+            )
+        )
+
+        val reloaded = ChatStore(file)
+        assertEquals("Pixa", reloaded.getMessages("assembit").single().senderName)
+        assertNull(reloaded.getMessages("cola").single().senderName)
+
+        val rawJson = file.readText()
+        assertTrue(rawJson.contains(""""senderName":"Pixa""""))
+        assertFalse(rawJson.contains(""""senderName":null"""))
+    }
 }

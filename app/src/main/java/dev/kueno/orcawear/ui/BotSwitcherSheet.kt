@@ -80,6 +80,15 @@ internal fun configSyncStatusColor(state: ConfigSyncUiState): Color = when (stat
     SyncState.LOADING, SyncState.IDLE -> OrcaColors.TextSecondary
 }
 
+/** Subtitle in the bot picker row: member list for groups, host for 1-to-1 bots. Pure for unit tests. */
+internal fun botPickerSubtitle(bot: BotConfig): String {
+    if (bot.isGroup) {
+        val membersText = bot.members.joinToString(" · ") { it.name }
+        return membersText.ifBlank { bot.host.ifBlank { "Grup" } }
+    }
+    return bot.host
+}
+
 @Composable
 fun BotSwitcherSheet(
     bots: List<BotConfig>,
@@ -427,18 +436,42 @@ private fun BotPickerRow(
 
         Spacer(modifier = Modifier.width(8.dp))
 
+        val subtitle = remember(bot.isGroup, bot.members, bot.host) { botPickerSubtitle(bot) }
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = bot.name,
-                color = OrcaColors.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (bot.host.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Text(
-                    text = bot.host,
+                    text = bot.name,
+                    color = OrcaColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (bot.isGroup) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(accent.copy(alpha = 0.20f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = if (bot.members.isNotEmpty()) "${bot.members.size}" else "Grup",
+                            color = accent,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
                     color = OrcaColors.TextSecondary,
                     fontSize = 10.sp,
                     maxLines = 1,

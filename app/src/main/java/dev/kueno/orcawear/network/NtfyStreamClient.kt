@@ -158,9 +158,134 @@ object NtfyStreamParser {
         return activeBotId
     }
 
+    /**
+     * Result of parsing speaker attribution for a group chat ntfy message.
+     */
+    data class ParsedGroupMessage(
+        val senderName: String?,
+        val bodyText: String
+    )
+
+    /**
+     * Extracts `senderName` and strips any redundant leading speaker prefix
+     * (`**Name:** `, `**Name**: `, or `Name: `) when [bot] is a group chat.
+     *
+     * Priority:
+     * 1. `sender:<Name>` tag in [event.tags] (canonicalized to a matching member's
+     *    display name when present in [bot.members]).
+     * 2. Leading `**Name:** ` / `**Name**: ` prefix in [rawText].
+     * 3. Leading `Name: ` prefix in [rawText] (matching a configured member or a
+     *    clean non-URL speaker token).
+     *
+     * For 1-to-1 bots (`bot?.isGroup != true`), returns `(null, rawText)` untouched.
+     */
+    fun extractGroupSenderAndText(
+        event: NtfyEvent,
+        rawText: String,
+        bot: BotConfig?
+    ): ParsedGroupMessage {
+        if (bot == null || !bot.isGroup) {
+            return ParsedGroupMessage(senderName = null, bodyText = rawText)
+        }
+
+        val tagSenderRaw = event.tags
+            .asSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith(SENDER_TAG_PREFIX, ignoreCase = true) }
+            ?.substring(SENDER_TAG_PREFIX.length)
+            ?.trim()
+            ?.ifBlank { null }
+
+        val canonicalTagSender = tagSenderRaw?.let { canonicalizeGroupMemberName(it, bot) }
+
+        if (canonicalTagSender != null) {
+            val aliases = buildSenderAliases(canonicalTagSender, tagSenderRaw, bot)
+            val stripped = stripMatchingLeadingPrefix(rawText, aliases)
+            return ParsedGroupMessage(senderName = canonicalTagSender, bodyText = stripped)
+        }
+
+        // No sender tag -> inspect leading **Name:** / **Name**: prefix first.
+        val boldMatch = BOLD_SPEAKER_PREFIX_REGEX.find(rawText)
+        if (boldMatch != null) {
+            val extracted = (boldMatch.groupValues[1].ifEmpty { boldMatch.groupValues[2] }).trim()
+            if (extracted.isNotEmpty()) {
+                val canonical = canonicalizeGroupMemberName(extracted, bot)
+                val stripped = rawText.substring(boldMatch.range.last + 1).trimStart()
+                return ParsedGroupMessage(senderName = canonical, bodyText = stripped)
+            }
+        }
+
+        // Fallback: plain `Name: <body...>` prefix (never match URLs or common labels).
+        val plainMatch = PLAIN_SPEAKER_PREFIX_REGEX.find(rawText)
+        if (plainMatch != null) {
+            val candidate = plainMatch.groupValues[1].trim()
+            val matchedMember = bot.members.firstOrNull { member ->
+                member.name.equals(candidate, ignoreCase = true) ||
+                    member.id.equals(candidate, ignoreCase = true)
+            }
+            if (matchedMember != null || isPlausibleSpeakerLabel(candidate)) {
+                val canonical = matchedMember?.name ?: candidate
+                val stripped = rawText.substring(plainMatch.range.last + 1).trimStart()
+                return ParsedGroupMessage(senderName = canonical, bodyText = stripped)
+            }
+        }
+
+        return ParsedGroupMessage(senderName = null, bodyText = rawText)
+    }
+
+    private fun canonicalizeGroupMemberName(rawName: String, bot: BotConfig): String {
+        val matched = bot.members.firstOrNull { member ->
+            member.name.equals(rawName, ignoreCase = true) ||
+                member.id.equals(rawName, ignoreCase = true)
+        }
+        return matched?.name ?: rawName
+    }
+
+    private fun buildSenderAliases(canonical: String, raw: String, bot: BotConfig): List<String> {
+        val aliases = linkedSetOf(canonical, raw)
+        bot.members.firstOrNull {
+            it.name.equals(canonical, ignoreCase = true) || it.id.equals(raw, ignoreCase = true)
+        }?.let { member ->
+            aliases.add(member.name)
+            aliases.add(member.id)
+        }
+        return aliases.filter { it.isNotBlank() }
+    }
+
+    private fun stripMatchingLeadingPrefix(rawText: String, aliases: List<String>): String {
+        for (alias in aliases) {
+            val escaped = Regex.escape(alias)
+            val pattern = Regex(
+                "^[ \\t]*(?:\\*\\*$escaped\\s*:\\*\\*|\\*\\*$escaped\\*\\*\\s*:|$escaped\\s*:)[ \\t]*",
+                RegexOption.IGNORE_CASE
+            )
+            val match = pattern.find(rawText)
+            if (match != null) {
+                return rawText.substring(match.range.last + 1).trimStart()
+            }
+        }
+        return rawText
+    }
+
+    private fun isPlausibleSpeakerLabel(candidate: String): Boolean {
+        if (candidate.length !in 1..24) return false
+        if (!candidate.first().isLetter()) return false
+        return candidate.lowercase() !in NON_SPEAKER_PREFIXES
+    }
+
     private const val MAX_CHAT_ACTIONS = 3
     private const val MAX_ACTION_LABEL_LENGTH = 24
+    private const val SENDER_TAG_PREFIX = "sender:"
     private val NEEDS_ATTENTION_TAGS = setOf("needs-attention", "approval", "action", "warning")
+    private val BOLD_SPEAKER_PREFIX_REGEX = Regex(
+        "^[ \\t]*(?:\\*\\*([^*\r\n:]{1,40})\\s*:\\*\\*|\\*\\*([^*\r\n:]{1,40})\\*\\*\\s*:)[ \\t]*"
+    )
+    private val PLAIN_SPEAKER_PREFIX_REGEX = Regex(
+        "^[ \\t]*([A-Za-z][A-Za-z0-9 _.-]{0,23}):[ \\t]+"
+    )
+    private val NON_SPEAKER_PREFIXES = setOf(
+        "http", "https", "mailto", "error", "warning", "warn", "note", "info", "tip", "status", "subject"
+    )
 }
 
 enum class NtfyConnectionState {

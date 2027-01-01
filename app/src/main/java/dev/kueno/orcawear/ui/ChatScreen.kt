@@ -116,6 +116,45 @@ internal fun resolveSwipeLayer(
 internal fun initialThreadBottomIndex(messageCount: Int, showThinking: Boolean): Int =
     (messageCount + (if (showThinking) 1 else 0) - 1).coerceAtLeast(0)
 
+/**
+ * High-contrast AMOLED fallback accents for group members when no explicit
+ * `accentColor` is provided in config.
+ */
+private val GROUP_MEMBER_FALLBACK_COLORS = listOf(
+    Color(0xFF38BDF8), // Sky
+    Color(0xFFF472B6), // Pink
+    Color(0xFF34D399), // Emerald
+    Color(0xFFFBBF24), // Amber
+    Color(0xFFA78BFA), // Violet
+    Color(0xFFFB923C)  // Orange
+)
+
+/**
+ * Resolves a distinct, deterministic accent color for a group speaker:
+ * uses the member's configured `accentColor` when present, otherwise picks
+ * deterministically from [GROUP_MEMBER_FALLBACK_COLORS] based on the speaker name.
+ * Pure for unit tests.
+ */
+internal fun resolveMemberAccentColor(bot: BotConfig, senderName: String): Color {
+    val clean = senderName.trim()
+    val matched = bot.members.firstOrNull { member ->
+        member.name.equals(clean, ignoreCase = true) ||
+            member.id.equals(clean, ignoreCase = true)
+    }
+    val configuredHex = matched?.accentColor?.trim()
+    if (!configuredHex.isNullOrEmpty()) {
+        return parseHexColor(configuredHex)
+    }
+    val index = Math.floorMod(clean.lowercase().hashCode(), GROUP_MEMBER_FALLBACK_COLORS.size)
+    return GROUP_MEMBER_FALLBACK_COLORS[index]
+}
+
+/** Compact member summary for group headers/empty states (e.g. `Tiko · Pixa`). */
+internal fun groupMembersSubtitle(bot: BotConfig): String {
+    if (!bot.isGroup || bot.members.isEmpty()) return ""
+    return bot.members.joinToString(" · ") { it.name }
+}
+
 // Hoisted immutable drawing objects: allocating these per recomposition would churn
 // the compiler/runtime for no benefit.
 private val UserBubbleShape = RoundedCornerShape(
@@ -155,8 +194,8 @@ private val BottomFadeBrush = Brush.verticalGradient(
 @Composable
 fun OrcaWearApp(
     state: ChatUiState,
-    onLaunchVoice: () -> Unit,
-    onLaunchSystemKeyboard: () -> Unit,
+    onLaunchVoice: (String?) -> Unit,
+    onLaunchSystemKeyboard: (String?) -> Unit,
     onOpenBotSwitcher: () -> Unit,
     onOpenKeyboardSheet: () -> Unit,
     onOpenStatusAutomations: () -> Unit,
@@ -265,7 +304,7 @@ fun OrcaWearApp(
                         } else {
                             ChatThreadScreen(
                                 state = state,
-                                onLaunchVoice = onLaunchVoice,
+                                onLaunchVoice = { onLaunchVoice(null) },
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
@@ -279,7 +318,7 @@ fun OrcaWearApp(
                         if (isBackground) {
                             ChatThreadScreen(
                                 state = state,
-                                onLaunchVoice = onLaunchVoice,
+                                onLaunchVoice = { onLaunchVoice(null) },
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
@@ -300,7 +339,7 @@ fun OrcaWearApp(
                         if (isBackground) {
                             ChatThreadScreen(
                                 state = state,
-                                onLaunchVoice = onLaunchVoice,
+                                onLaunchVoice = { onLaunchVoice(null) },
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
                                 onRetryMessage = onRetryMessage,
@@ -312,6 +351,7 @@ fun OrcaWearApp(
                                 bot = state.activeBot,
                                 onQuickReply = onQuickReply,
                                 onOpenSystemKeyboard = onLaunchSystemKeyboard,
+                                onOpenVoiceWithMention = onLaunchVoice,
                                 onDismiss = onDismissSheet
                             )
                         }
@@ -657,8 +697,25 @@ private fun BotSwitcherPill(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 88.dp)
+                    modifier = Modifier.widthIn(max = if (targetBot.isGroup) 76.dp else 88.dp)
                 )
+                if (targetBot.isGroup && targetBot.members.isNotEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(OrcaColors.UserSurface)
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = targetBot.members.size.toString(),
+                            color = OrcaColors.TextSecondary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
         NtfyStatusDot(
@@ -764,12 +821,18 @@ private fun EmptyBotThreadState(
             fontWeight = FontWeight.SemiBold,
             maxLines = 1
         )
-        if (bot.host.isNotBlank()) {
+        val subtitle = if (bot.isGroup) {
+            groupMembersSubtitle(bot).ifBlank { bot.host }
+        } else {
+            bot.host
+        }
+        if (subtitle.isNotBlank()) {
             Text(
-                text = bot.host,
+                text = subtitle,
                 color = OrcaColors.TextMuted,
                 fontSize = 10.sp,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
@@ -871,7 +934,19 @@ private fun BotBubble(
     onTriggerAction: (String, ChatAction) -> Unit
 ) {
     val entranceModifier = rememberEntranceModifier(animateEntrance)
-    val accent = remember(bot.accentHex) { parseHexColor(bot.accentHex) }
+    val groupSpeaker = if (bot.isGroup) message.senderName?.trim()?.ifBlank { null } else null
+    val accent = remember(bot.accentHex, bot.members, groupSpeaker) {
+        if (groupSpeaker != null) {
+            resolveMemberAccentColor(bot, groupSpeaker)
+        } else {
+            parseHexColor(bot.accentHex)
+        }
+    }
+    val bubbleBorderColor = if (groupSpeaker != null) {
+        accent.copy(alpha = 0.30f)
+    } else {
+        OrcaColors.BotBorder
+    }
     val imageUrl = message.imageUrl
     val hasText = message.text.isNotBlank()
     // Parsed once per message text and remembered across recompositions, so
@@ -889,28 +964,55 @@ private fun BotBubble(
                 .widthIn(max = 176.dp)
                 .clip(BotBubbleShape)
                 .background(OrcaColors.BotSurface)
-                .border(1.dp, OrcaColors.BotBorder, BotBubbleShape)
+                .border(1.dp, bubbleBorderColor, BotBubbleShape)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier.padding(start = 11.dp, end = 11.dp, top = 8.dp)
             ) {
-                BotAvatar(
-                    bot = bot,
-                    size = 15.dp,
-                    avatarVersion = avatarVersion,
-                    showBorder = false
-                )
-                Text(
-                    text = bot.name,
-                    color = OrcaColors.TextSecondary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                if (groupSpeaker != null) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(15.dp)
+                            .clip(CircleShape)
+                            .background(accent.copy(alpha = 0.22f))
+                            .border(0.8.dp, accent.copy(alpha = 0.55f), CircleShape)
+                    ) {
+                        Text(
+                            text = groupSpeaker.first().uppercaseChar().toString(),
+                            color = accent,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Text(
+                        text = groupSpeaker,
+                        color = accent,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    BotAvatar(
+                        bot = bot,
+                        size = 15.dp,
+                        avatarVersion = avatarVersion,
+                        showBorder = false
+                    )
+                    Text(
+                        text = bot.name,
+                        color = OrcaColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .size(4.dp)

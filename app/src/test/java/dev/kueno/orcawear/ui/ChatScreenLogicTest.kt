@@ -1,9 +1,14 @@
 package dev.kueno.orcawear.ui
 
+import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.model.ConfigSyncUiState
+import dev.kueno.orcawear.model.GroupMember
 import dev.kueno.orcawear.model.SyncState
 import dev.kueno.orcawear.ui.theme.OrcaColors
+import dev.kueno.orcawear.ui.theme.parseHexColor
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatScreenLogicTest {
@@ -202,5 +207,55 @@ class ChatScreenLogicTest {
             OrcaColors.ErrorRed,
             configSyncStatusColor(ConfigSyncUiState(syncState = SyncState.ERROR))
         )
+    }
+
+    @Test
+    fun groupUiHelpers_formatSubtitlesMentionsAndMemberAccents() {
+        val groupBot = BotConfig(
+            id = "assembit",
+            name = "Assembit",
+            host = "Local PC",
+            isGroup = true,
+            members = listOf(
+                GroupMember("tiko", "Tiko", "#38BDF8"),
+                GroupMember("pixa", "Pixa", null)
+            ),
+            defaultMember = "tiko"
+        )
+        val dmBot = BotConfig(id = "cola", name = "Cola", host = "Local PC")
+
+        assertEquals("Tiko · Pixa", groupMembersSubtitle(groupBot))
+        assertEquals("", groupMembersSubtitle(dmBot))
+        assertEquals("Tiko · Pixa", botPickerSubtitle(groupBot))
+        assertEquals("Local PC", botPickerSubtitle(dmBot))
+
+        // Configured accent color wins; omitted accent falls back deterministically.
+        assertEquals(parseHexColor("#38BDF8"), resolveMemberAccentColor(groupBot, "Tiko"))
+        val pixaColor1 = resolveMemberAccentColor(groupBot, "Pixa")
+        val pixaColor2 = resolveMemberAccentColor(groupBot, "pixa")
+        assertEquals(pixaColor1, pixaColor2)
+
+        // Two distinct members without explicit colors get deterministic accents.
+        val noColorGroup = groupBot.copy(
+            members = listOf(GroupMember("tiko", "Tiko"), GroupMember("pixa", "Pixa"))
+        )
+        assertNotEquals(
+            resolveMemberAccentColor(noColorGroup, "Tiko"),
+            resolveMemberAccentColor(noColorGroup, "Pixa")
+        )
+
+        // Mention options for group vs 1-to-1
+        val mentions = buildGroupMentionOptions(groupBot)
+        assertEquals(listOf("@Tiko", "@Pixa", "@all"), mentions.map { it.token })
+        assertTrue(buildGroupMentionOptions(dmBot).isEmpty())
+
+        val singleMemberGroup = groupBot.copy(members = listOf(GroupMember("tiko", "Tiko")))
+        assertEquals(listOf("@Tiko"), buildGroupMentionOptions(singleMemberGroup).map { it.token })
+
+        // Mention prefix application avoids double-prefixing
+        assertEquals("@Pixa Status?", applyMentionPrefix("@Pixa", "Status?"))
+        assertEquals("@tiko cek backend", applyMentionPrefix("@Pixa", "@tiko cek backend"))
+        assertEquals("Status?", applyMentionPrefix(null, "  Status?  "))
+        assertEquals("", applyMentionPrefix("@Pixa", "   "))
     }
 }

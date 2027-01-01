@@ -331,7 +331,8 @@ class ChatRepository(private val application: Application) {
                             synced = result.config,
                             explicitQuickReplyBotIds = result.explicitQuickReplyBotIds,
                             explicitAccentBotIds = result.explicitAccentBotIds,
-                            explicitNtfyBaseUrl = result.explicitNtfyBaseUrl
+                            explicitNtfyBaseUrl = result.explicitNtfyBaseUrl,
+                            explicitGroupBotIds = result.explicitGroupBotIds
                         )
                         val saved = ConfigLoader.saveExternalConfig(application, merged)
                         if (!saved) {
@@ -609,7 +610,8 @@ class ChatRepository(private val application: Application) {
             bots = current.config.bots,
             activeBotId = current.activeBotId
         )
-        val incomingMessage = buildIncomingMessage(event, targetBotId)
+        val targetBot = current.config.bots.firstOrNull { it.id == targetBotId }
+        val incomingMessage = buildIncomingMessage(event, targetBotId, targetBot = targetBot)
 
         val visibleInForeground = current.isAppInForeground && targetBotId == current.activeBotId
         // If a non-action high-priority/tagged message arrives while the user is
@@ -1073,7 +1075,8 @@ class ChatRepository(private val application: Application) {
         internal fun buildIncomingMessage(
             event: NtfyEvent,
             targetBotId: String,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            targetBot: BotConfig? = null
         ): ChatMessage {
             val attachment = event.attachment
             val imageUrl = if (NtfyStreamParser.isImageAttachment(attachment)) {
@@ -1083,10 +1086,15 @@ class ChatRepository(private val application: Application) {
             }
             val attachmentName = attachment?.name?.trim()?.ifBlank { null }
             val rawText = event.message.orEmpty().trim()
+            val parsedGroup = NtfyStreamParser.extractGroupSenderAndText(
+                event = event,
+                rawText = rawText,
+                bot = targetBot
+            )
             // Image-only messages keep an empty text (the bubble renders the image);
             // other file attachments get a friendly paper-clip fallback label.
             val text = when {
-                rawText.isNotEmpty() -> rawText
+                parsedGroup.bodyText.isNotEmpty() -> parsedGroup.bodyText
                 imageUrl != null -> ""
                 attachment != null -> "📎 ${attachmentName ?: "Lampiran"}"
                 else -> ""
@@ -1103,7 +1111,8 @@ class ChatRepository(private val application: Application) {
                 imageUrl = imageUrl,
                 attachmentName = attachmentName,
                 actions = actions,
-                needsAttention = NtfyStreamParser.isNeedsAttention(event, actions)
+                needsAttention = NtfyStreamParser.isNeedsAttention(event, actions),
+                senderName = parsedGroup.senderName
             )
         }
 

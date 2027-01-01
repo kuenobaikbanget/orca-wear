@@ -3,6 +3,7 @@ package dev.kueno.orcawear
 import dev.kueno.orcawear.model.ActionStyle
 import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.model.ChatAction
+import dev.kueno.orcawear.model.GroupMember
 import dev.kueno.orcawear.model.NtfyAction
 import dev.kueno.orcawear.model.NtfyAttachment
 import dev.kueno.orcawear.model.NtfyEvent
@@ -364,5 +365,103 @@ class NtfyStreamTest {
         assertTrue(NtfyStreamParser.isNeedsAttention(plain.copy(tags = listOf("warning")), emptyList()))
         assertTrue(NtfyStreamParser.isNeedsAttention(plain.copy(tags = listOf("Action")), emptyList()))
         assertFalse(NtfyStreamParser.isNeedsAttention(plain.copy(tags = listOf("info")), emptyList()))
+    }
+
+    @Test
+    fun `extractGroupSenderAndText extracts sender from tag or prefix and strips redundant prefix`() {
+        val groupBot = BotConfig(
+            id = "assembit",
+            name = "Assembit",
+            isGroup = true,
+            members = listOf(
+                GroupMember("tiko", "Tiko", "#38BDF8"),
+                GroupMember("pixa", "Pixa", "#F472B6")
+            ),
+            defaultMember = "tiko"
+        )
+        val oneToOneBot = BotConfig(id = "cola", name = "Cola")
+
+        // 1. sender:<Name> tag + **Name:** prefix -> strips prefix, keeps clean body
+        val tagAndBold = NtfyStreamParser.extractGroupSenderAndText(
+            event = NtfyEvent(id = "g1", tags = listOf("sender:Tiko", "ci")),
+            rawText = "**Tiko:** Backend siap deploy!",
+            bot = groupBot
+        )
+        assertEquals("Tiko", tagAndBold.senderName)
+        assertEquals("Backend siap deploy!", tagAndBold.bodyText)
+
+        // 2. sender:<id> canonicalized to member display name + multi-chunk prefix preserved
+        val tagIdMultiChunk = NtfyStreamParser.extractGroupSenderAndText(
+            event = NtfyEvent(id = "g2", tags = listOf("sender:pixa")),
+            rawText = "**Pixa:** [1/2]\nRender part 1",
+            bot = groupBot
+        )
+        assertEquals("Pixa", tagIdMultiChunk.senderName)
+        assertEquals("[1/2]\nRender part 1", tagIdMultiChunk.bodyText)
+
+        // 3. sender:<Name> tag with no body prefix -> preserves body
+        val tagOnly = NtfyStreamParser.extractGroupSenderAndText(
+            event = NtfyEvent(id = "g3", tags = listOf("sender:Pixa")),
+            rawText = "Render selesai!",
+            bot = groupBot
+        )
+        assertEquals("Pixa", tagOnly.senderName)
+        assertEquals("Render selesai!", tagOnly.bodyText)
+
+        // 4. No tag, leading **Pixa:** prefix -> extracts sender and strips prefix
+        val boldOnly = NtfyStreamParser.extractGroupSenderAndText(
+            event = NtfyEvent(id = "g4"),
+            rawText = "**Pixa:** Preview sudah diupload",
+            bot = groupBot
+        )
+        assertEquals("Pixa", boldOnly.senderName)
+        assertEquals("Preview sudah diupload", boldOnly.bodyText)
+
+        // 5. No tag, plain `Tiko: ...` prefix -> extracts sender and strips prefix
+        val plainPrefix = NtfyStreamParser.extractGroupSenderAndText(
+            event = NtfyEvent(id = "g5"),
+            rawText = "Tiko: Semua test hijau",
+            bot = groupBot
+        )
+        assertEquals("Tiko", plainPrefix.senderName)
+        assertEquals("Semua test hijau", plainPrefix.bodyText)
+
+        // 6. URLs and Error: lines are not misidentified as speakers
+        val urlBody = NtfyStreamParser.extractGroupSenderAndText(
+            event = NtfyEvent(id = "g6"),
+            rawText = "https://example.com/status",
+            bot = groupBot
+        )
+        assertNull(urlBody.senderName)
+        assertEquals("https://example.com/status", urlBody.bodyText)
+
+        val errorBody = NtfyStreamParser.extractGroupSenderAndText(
+            event = NtfyEvent(id = "g7"),
+            rawText = "Error: timeout",
+            bot = groupBot
+        )
+        assertNull(errorBody.senderName)
+        assertEquals("Error: timeout", errorBody.bodyText)
+
+        // 7. 1-to-1 bot is completely untouched
+        val dm = NtfyStreamParser.extractGroupSenderAndText(
+            event = NtfyEvent(id = "dm1", tags = listOf("sender:Tiko")),
+            rawText = "**Tiko:** Halo",
+            bot = oneToOneBot
+        )
+        assertNull(dm.senderName)
+        assertEquals("**Tiko:** Halo", dm.bodyText)
+    }
+
+    @Test
+    fun `routes group title Assembit to group bot id`() {
+        val allBots = bots + BotConfig(
+            id = "assembit",
+            name = "Assembit",
+            isGroup = true,
+            members = listOf(GroupMember("tiko", "Tiko"), GroupMember("pixa", "Pixa"))
+        )
+        assertEquals("assembit", NtfyStreamParser.resolveTargetBotId("Assembit", allBots, "cola"))
+        assertEquals("assembit", NtfyStreamParser.resolveTargetBotId("assembit", allBots, "cola"))
     }
 }

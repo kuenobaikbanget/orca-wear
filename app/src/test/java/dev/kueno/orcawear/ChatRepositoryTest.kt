@@ -1,9 +1,11 @@
 package dev.kueno.orcawear
 
 import dev.kueno.orcawear.model.BackgroundNotifyMode
+import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.model.BridgeStatusSnapshot
 import dev.kueno.orcawear.model.BridgeStatusUiState
 import dev.kueno.orcawear.model.ChatMessage
+import dev.kueno.orcawear.model.GroupMember
 import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.NtfyAction
 import dev.kueno.orcawear.model.NtfyEvent
@@ -269,5 +271,41 @@ class ChatRepositoryTest {
         assertEquals("502", ChatRepository.conciseErrorReason("HTTP 502"))
         assertEquals("koneksi gagal", ChatRepository.conciseErrorReason("  koneksi   gagal  "))
         assertEquals(24, ChatRepository.conciseErrorReason("a".repeat(40)).length)
+    }
+
+    @Test
+    fun `buildIncomingMessage extracts senderName and strips prefix for group bots`() {
+        val groupBot = BotConfig(
+            id = "assembit",
+            name = "Assembit",
+            isGroup = true,
+            members = listOf(
+                GroupMember("tiko", "Tiko", "#38BDF8"),
+                GroupMember("pixa", "Pixa", "#F472B6")
+            ),
+            defaultMember = "tiko"
+        )
+        val event = NtfyEvent(
+            id = "grp1",
+            time = 1_700_000_200L,
+            event = "message",
+            topic = "orca",
+            title = "Assembit",
+            message = "**Pixa:** Render video selesai!",
+            tags = listOf("sender:Pixa")
+        )
+
+        val msg = ChatRepository.buildIncomingMessage(event, "assembit", targetBot = groupBot, nowMs = 999L)
+        assertEquals("assembit", msg.botId)
+        assertEquals("Pixa", msg.senderName)
+        assertEquals("Render video selesai!", msg.text)
+        assertEquals("Pixa: Render video selesai!", NotificationHelper.previewText(msg))
+
+        // 1-to-1 bot leaves senderName null and keeps raw text.
+        val dmBot = BotConfig(id = "cola", name = "Cola")
+        val dmMsg = ChatRepository.buildIncomingMessage(event, "cola", targetBot = dmBot, nowMs = 999L)
+        assertNull(dmMsg.senderName)
+        assertEquals("**Pixa:** Render video selesai!", dmMsg.text)
+        assertEquals("**Pixa:** Render video selesai!", NotificationHelper.previewText(dmMsg))
     }
 }

@@ -464,4 +464,58 @@ class BridgeClientTest {
         val result = client.fetchClientConfig(bot)
         assertEquals(BridgeConfigSyncResult.DemoMode, result)
     }
+
+    @Test
+    fun `fetchClientConfig parses group bot fields and tracks explicitGroupBotIds`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "ok": true,
+                  "config": {
+                    "ntfyBaseUrl": "https://ntfy.example",
+                    "ntfyTopic": "topic-group",
+                    "bots": [
+                      {
+                        "id": "cola",
+                        "name": "Cola",
+                        "accentHex": "#38BDF8"
+                      },
+                      {
+                        "id": "assembit",
+                        "name": "Assembit",
+                        "accentColor": "#A78BFA",
+                        "isGroup": true,
+                        "defaultMember": "tiko",
+                        "members": [
+                          {"id": "tiko", "name": "Tiko", "accentColor": "#38BDF8"},
+                          {"id": "pixa", "name": "Pixa", "accentColor": "#F472B6"}
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        server.start()
+        try {
+            val client = BridgeClient()
+            val bot = BotConfig(id = "assembit", name = "Assembit", webhookUrl = server.url("/webhook").toString())
+
+            val result = client.fetchClientConfig(bot) as BridgeConfigSyncResult.Success
+            assertEquals(setOf("assembit"), result.explicitGroupBotIds)
+            assertEquals(setOf("cola", "assembit"), result.explicitAccentBotIds)
+
+            val group = result.config.bots.first { it.id == "assembit" }
+            assertTrue(group.isGroup)
+            assertEquals("#A78BFA", group.accentHex)
+            assertEquals("tiko", group.defaultMember)
+            assertEquals(listOf("tiko", "pixa"), group.members.map { it.id })
+            assertEquals(listOf("#38BDF8", "#F472B6"), group.members.map { it.accentColor })
+        } finally {
+            server.shutdown()
+        }
+    }
 }

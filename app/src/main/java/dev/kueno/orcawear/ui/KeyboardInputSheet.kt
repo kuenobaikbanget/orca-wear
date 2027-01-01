@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,7 +20,10 @@ import androidx.compose.ui.res.painterResource
 import dev.kueno.orcawear.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +44,7 @@ import androidx.wear.compose.material.Scaffold
 import androidx.wear.compose.material.Text
 import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.ui.theme.OrcaColors
+import dev.kueno.orcawear.ui.theme.parseHexColor
 
 /** Fallback quick replies when a bot has no `quickReplies` configured. */
 val DEFAULT_QUICK_REPLIES = listOf(
@@ -48,6 +53,46 @@ val DEFAULT_QUICK_REPLIES = listOf(
     "Lanjut"
 )
 
+/** One tappable `@mention` target chip in a group chat's secondary input sheet. */
+internal data class GroupMentionOption(
+    val token: String,
+    val label: String,
+    val accentHex: String? = null
+)
+
+/**
+ * Builds the 1-tap `@member` chips for a group chat (e.g. `@Tiko`, `@Pixa`, `@all`).
+ * Returns empty for 1-to-1 bots. Pure for unit tests.
+ */
+internal fun buildGroupMentionOptions(bot: BotConfig): List<GroupMentionOption> {
+    if (!bot.isGroup || bot.members.isEmpty()) return emptyList()
+    val options = bot.members.map { member ->
+        GroupMentionOption(
+            token = "@${member.name}",
+            label = "@${member.name}",
+            accentHex = member.accentColor
+        )
+    }.toMutableList()
+    if (bot.members.size > 1) {
+        options.add(GroupMentionOption(token = "@all", label = "@all", accentHex = null))
+    }
+    return options
+}
+
+/**
+ * Prepends [mentionToken] (e.g. `@Pixa` or `@all`) to [text] unless [mentionToken]
+ * is blank or [text] already begins with an explicit `@` mention. Pure for unit tests.
+ */
+internal fun applyMentionPrefix(mentionToken: String?, text: String): String {
+    val trimmedText = text.trim()
+    if (trimmedText.isEmpty()) return ""
+    val cleanMention = mentionToken?.trim().orEmpty()
+    if (cleanMention.isEmpty() || trimmedText.startsWith("@")) {
+        return trimmedText
+    }
+    return "$cleanMention $trimmedText"
+}
+
 // Hoisted immutable shape (previously allocated on every recomposition).
 private val QuickReplyShape = RoundedCornerShape(22.dp)
 
@@ -55,12 +100,15 @@ private val QuickReplyShape = RoundedCornerShape(22.dp)
 fun KeyboardInputSheet(
     bot: BotConfig,
     onQuickReply: (String) -> Unit,
-    onOpenSystemKeyboard: () -> Unit,
+    onOpenSystemKeyboard: (String?) -> Unit,
+    onOpenVoiceWithMention: (String?) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
     val focusRequester = remember { FocusRequester() }
     val quickReplies = bot.quickReplies.ifEmpty { DEFAULT_QUICK_REPLIES }
+    val mentionOptions = remember(bot.isGroup, bot.members) { buildGroupMentionOptions(bot) }
+    var selectedMention by remember(bot.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
@@ -87,8 +135,9 @@ fun KeyboardInputSheet(
                 )
         ) {
             item(key = "title") {
+                val targetLabel = selectedMention ?: bot.name
                 Text(
-                    text = "Kirim ke ${bot.name}",
+                    text = "Kirim ke $targetLabel",
                     color = OrcaColors.TextSecondary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -98,35 +147,124 @@ fun KeyboardInputSheet(
                 )
             }
 
+            if (mentionOptions.isNotEmpty()) {
+                item(key = "group_mentions") {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        mentionOptions.chunked(3).forEach { rowOptions ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                rowOptions.forEach { option ->
+                                    val isSelected = selectedMention == option.token
+                                    val chipAccent = remember(option.accentHex, option.token, bot.members) {
+                                        if (option.token == "@all") {
+                                            OrcaColors.PrimaryWhite
+                                        } else if (!option.accentHex.isNullOrBlank()) {
+                                            parseHexColor(option.accentHex)
+                                        } else {
+                                            resolveMemberAccentColor(bot, option.token.removePrefix("@"))
+                                        }
+                                    }
+                                    val bgColor = if (isSelected) {
+                                        chipAccent.copy(alpha = 0.24f)
+                                    } else {
+                                        OrcaColors.CardSurface
+                                    }
+                                    val borderColor = if (isSelected) {
+                                        chipAccent
+                                    } else {
+                                        OrcaColors.SubtleBorder
+                                    }
+                                    val textColor = if (isSelected) chipAccent else OrcaColors.TextPrimary
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(bgColor)
+                                            .border(1.dp, borderColor, CircleShape)
+                                            .wearPressClickable(
+                                                onClick = {
+                                                    selectedMention = if (isSelected) null else option.token
+                                                }
+                                            )
+                                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = option.label,
+                                            color = textColor,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item(key = "system_keyboard") {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(CircleShape)
-                        .background(OrcaColors.PrimaryWhite)
-                        .wearPressClickable(onClick = onOpenSystemKeyboard)
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_keyboard),
-                        contentDescription = null,
-                        tint = OrcaColors.PureBlack,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Keyboard",
-                        color = OrcaColors.PureBlack,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(OrcaColors.PrimaryWhite)
+                            .wearPressClickable(onClick = { onOpenSystemKeyboard(selectedMention) })
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_keyboard),
+                            contentDescription = null,
+                            tint = OrcaColors.PureBlack,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Keyboard",
+                            color = OrcaColors.PureBlack,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                    if (selectedMention != null) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(OrcaColors.SecondaryButtonSurface)
+                                .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
+                                .wearPressClickable(onClick = { onOpenVoiceWithMention(selectedMention) })
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_mic),
+                                contentDescription = "Bicara ke $selectedMention",
+                                tint = OrcaColors.TextPrimary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
                 }
             }
 
             items(items = quickReplies, key = { it }) { quickText ->
+                val composedText = applyMentionPrefix(selectedMention, quickText)
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -134,15 +272,16 @@ fun KeyboardInputSheet(
                         .clip(QuickReplyShape)
                         .background(OrcaColors.SecondaryButtonSurface)
                         .border(1.dp, OrcaColors.SubtleBorder, QuickReplyShape)
-                        .wearPressClickable(onClick = { onQuickReply(quickText) })
+                        .wearPressClickable(onClick = { onQuickReply(composedText) })
                         .padding(horizontal = 14.dp, vertical = 9.dp)
                 ) {
                     Text(
-                        text = quickText,
+                        text = composedText,
                         color = OrcaColors.TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
