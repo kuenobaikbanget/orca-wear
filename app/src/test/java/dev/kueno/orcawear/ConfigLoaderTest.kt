@@ -2,7 +2,10 @@ package dev.kueno.orcawear
 
 import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.data.ConfigSource
+import dev.kueno.orcawear.model.AppConfig
+import dev.kueno.orcawear.model.BotConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -225,5 +228,186 @@ class ConfigLoaderTest {
             listOf("A", "B"),
             ConfigLoader.normalizeQuickReplies(listOf("A", "A", " B ", "B"))
         )
+    }
+
+    @Test
+    fun `mergeSyncedConfig preserves ntfy fields and bots when synced payload is blank`() {
+        val current = AppConfig(
+            ntfyBaseUrl = "https://ntfy.vps.example",
+            ntfyTopic = "topic-current",
+            ntfyToken = "watch-ro-token",
+            bots = listOf(
+                BotConfig(
+                    id = "cola",
+                    name = "Cola",
+                    webhookUrl = "https://bridge.example/webhook",
+                    webhookToken = "web-tok"
+                )
+            )
+        )
+        // Bridge intentionally omits ntfyToken; blank fields must never clobber current values.
+        val synced = AppConfig(ntfyBaseUrl = "", ntfyTopic = "  ", ntfyToken = "", bots = emptyList())
+
+        val merged = ConfigLoader.mergeSyncedConfig(current, synced)
+
+        assertEquals("https://ntfy.vps.example", merged.ntfyBaseUrl)
+        assertEquals("topic-current", merged.ntfyTopic)
+        assertEquals("watch-ro-token", merged.ntfyToken)
+        assertEquals(current.bots, merged.bots)
+    }
+
+    @Test
+    fun `mergeSyncedConfig overrides ntfy fields when synced provides non-blank values`() {
+        val current = AppConfig(
+            ntfyBaseUrl = "https://ntfy.sh",
+            ntfyTopic = "old-topic",
+            ntfyToken = "old-tok",
+            bots = emptyList()
+        )
+        val synced = AppConfig(
+            ntfyBaseUrl = "https://ntfy.vps.example",
+            ntfyTopic = "new-topic",
+            ntfyToken = "new-tok",
+            bots = emptyList()
+        )
+
+        val merged = ConfigLoader.mergeSyncedConfig(current, synced)
+
+        assertEquals("https://ntfy.vps.example", merged.ntfyBaseUrl)
+        assertEquals("new-topic", merged.ntfyTopic)
+        assertEquals("new-tok", merged.ntfyToken)
+    }
+
+    @Test
+    fun `mergeSyncedConfig preserves per-bot webhookUrl and webhookToken when blank in synced`() {
+        val current = AppConfig(
+            bots = listOf(
+                BotConfig(
+                    id = "cola",
+                    name = "Cola",
+                    webhookUrl = "https://old.example/webhook",
+                    webhookToken = "old-webhook-tok",
+                    quickReplies = listOf("Old")
+                )
+            )
+        )
+        // Case-insensitive id match; synced bot omits webhook credentials -> keep existing.
+        val synced = AppConfig(
+            bots = listOf(
+                BotConfig(
+                    id = "COLA",
+                    name = "Cola Renamed",
+                    webhookUrl = "",
+                    webhookToken = "",
+                    quickReplies = emptyList()
+                )
+            )
+        )
+
+        val merged = ConfigLoader.mergeSyncedConfig(current, synced)
+
+        val bot = merged.bots.single()
+        assertEquals("Cola Renamed", bot.name)
+        assertEquals("https://old.example/webhook", bot.webhookUrl)
+        assertEquals("old-webhook-tok", bot.webhookToken)
+        // An explicitly synced empty quickReplies list clears the old ones.
+        assertEquals(emptyList<String>(), bot.quickReplies)
+    }
+
+    @Test
+    fun `mergeSyncedConfig applies synced webhook credentials quick replies and new bots`() {
+        val current = AppConfig(
+            bots = listOf(
+                BotConfig(
+                    id = "cola",
+                    name = "Cola",
+                    webhookUrl = "https://old.example/webhook",
+                    webhookToken = "old-tok"
+                )
+            )
+        )
+        val synced = AppConfig(
+            bots = listOf(
+                BotConfig(
+                    id = "cola",
+                    name = "Cola",
+                    webhookUrl = "https://new.example/webhook",
+                    webhookToken = "new-tok",
+                    quickReplies = listOf("Hi", "Status?")
+                ),
+                BotConfig(id = "betmen", name = "Betmen", webhookUrl = "https://b.example/webhook")
+            )
+        )
+
+        val merged = ConfigLoader.mergeSyncedConfig(current, synced)
+
+        assertEquals(2, merged.bots.size)
+        assertEquals("https://new.example/webhook", merged.bots[0].webhookUrl)
+        assertEquals("new-tok", merged.bots[0].webhookToken)
+        assertEquals(listOf("Hi", "Status?"), merged.bots[0].quickReplies)
+        assertEquals("betmen", merged.bots[1].id)
+        assertEquals("https://b.example/webhook", merged.bots[1].webhookUrl)
+    }
+
+    @Test
+    fun `mergeSyncedConfig normalizes synced bot fields`() {
+        val current = AppConfig(bots = emptyList())
+        val synced = AppConfig(
+            ntfyBaseUrl = "   ",
+            bots = listOf(
+                BotConfig(
+                    id = "  cola  ",
+                    name = "  Cola  ",
+                    accentHex = " ",
+                    quickReplies = listOf("  X  ", "X", "   ", "Y".repeat(40))
+                )
+            )
+        )
+
+        val merged = ConfigLoader.mergeSyncedConfig(current, synced)
+
+        // Blank synced baseUrl keeps the current one (the default ntfy.sh here).
+        assertEquals(current.ntfyBaseUrl, merged.ntfyBaseUrl)
+        val bot = merged.bots.single()
+        assertEquals("cola", bot.id)
+        assertEquals("Cola", bot.name)
+        assertEquals("#38BDF8", bot.accentHex)
+        assertEquals(listOf("X", "Y".repeat(32)), bot.quickReplies)
+    }
+
+    @Test
+    fun `saveConfigToFile writes atomically creates parent dirs and round-trips through loadFromSources`() {
+        val file = File(tempFolder.root, "nested/bots.local.json")
+        val config = AppConfig(
+            ntfyBaseUrl = "https://ntfy.vps.example",
+            ntfyTopic = "topic-x",
+            ntfyToken = "tok-x",
+            bots = listOf(
+                BotConfig(
+                    id = "cola",
+                    name = "Cola",
+                    webhookUrl = "https://bridge.example/webhook",
+                    webhookToken = "wt",
+                    quickReplies = listOf("A")
+                )
+            )
+        )
+
+        assertTrue(ConfigLoader.saveConfigToFile(file, config))
+        assertTrue(file.isFile)
+        assertFalse("tmp file must be renamed away", File(tempFolder.root, "nested/bots.local.json.tmp").exists())
+
+        val loaded = ConfigLoader.loadFromSources(externalFile = file, openAsset = { null })
+        assertEquals(ConfigSource.EXTERNAL_LOCAL, loaded.source)
+        assertEquals(config, loaded.config)
+    }
+
+    @Test
+    fun `saveConfigToFile returns false when the target path is not writable`() {
+        val blocker = File(tempFolder.root, "blocker")
+        blocker.writeText("i am a file, not a directory")
+        val target = File(blocker, "bots.local.json")
+
+        assertFalse(ConfigLoader.saveConfigToFile(target, AppConfig()))
     }
 }

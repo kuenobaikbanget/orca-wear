@@ -9,8 +9,10 @@ import dev.kueno.orcawear.data.ConfigSource
 import dev.kueno.orcawear.model.AppConfig
 import dev.kueno.orcawear.model.BackgroundNotifyMode
 import dev.kueno.orcawear.model.BotConfig
+import dev.kueno.orcawear.model.BridgeStatusUiState
 import dev.kueno.orcawear.model.ChatAction
 import dev.kueno.orcawear.model.ChatMessage
+import dev.kueno.orcawear.model.ConfigSyncUiState
 import dev.kueno.orcawear.model.VoiceLanguage
 import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.network.NtfyConnectionState
@@ -24,7 +26,8 @@ import kotlinx.coroutines.flow.update
 enum class ActiveSheet {
     NONE,
     BOT_SWITCHER,
-    KEYBOARD_INPUT
+    KEYBOARD_INPUT,
+    STATUS_AUTOMATIONS
 }
 
 @Immutable
@@ -45,7 +48,9 @@ data class ChatUiState(
     val pendingVoiceConfirmText: String? = null,
     val activeSheet: ActiveSheet = ActiveSheet.NONE,
     val ntfyState: NtfyConnectionState = NtfyConnectionState.DISABLED,
-    val avatarVersion: Int = 0
+    val avatarVersion: Int = 0,
+    val bridgeStatus: BridgeStatusUiState = BridgeStatusUiState(),
+    val configSync: ConfigSyncUiState = ConfigSyncUiState()
 ) {
     val activeBot: BotConfig
         get() = config.bots.firstOrNull { it.id == activeBotId }
@@ -96,7 +101,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             pendingVoiceConfirmText = local.pendingVoiceConfirmText,
             activeSheet = local.activeSheet,
             ntfyState = repo.ntfyState,
-            avatarVersion = local.avatarVersion
+            avatarVersion = local.avatarVersion,
+            bridgeStatus = repo.bridgeStatus,
+            configSync = repo.configSync
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, ChatUiState())
 
@@ -209,5 +216,27 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** Fires one action button on a bot message (Allow / Deny / choice). */
     fun onTriggerAction(messageId: String, action: ChatAction) {
         repository.triggerMessageAction(uiState.value.activeBotId, messageId, action)
+    }
+
+    // --- Phase 2: bridge status, automations & OTA config sync ---------------
+
+    /** Refreshes the bridge status snapshot (agents / automations / gates). */
+    fun refreshBridgeStatus() {
+        repository.refreshBridgeStatus()
+    }
+
+    /** Triggers one bridge automation for the active bot. */
+    fun triggerAutomation(automationId: String) {
+        repository.triggerAutomation(automationId)
+    }
+
+    /** Pulls the latest config from the bridge and applies it (OTA sync). */
+    fun syncConfigFromBridge() {
+        repository.syncConfigFromBridge()
+    }
+
+    /** Clears the transient config-sync banner (e.g. when the sheet closes). */
+    fun clearConfigSyncFeedback() {
+        repository.clearConfigSyncFeedback()
     }
 }

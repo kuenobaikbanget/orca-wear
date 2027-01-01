@@ -1,11 +1,17 @@
 package dev.kueno.orcawear
 
 import dev.kueno.orcawear.model.BackgroundNotifyMode
+import dev.kueno.orcawear.model.BridgeStatusSnapshot
+import dev.kueno.orcawear.model.BridgeStatusUiState
 import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.NtfyAction
 import dev.kueno.orcawear.model.NtfyEvent
+import dev.kueno.orcawear.model.RemoteAgentStatus
 import dev.kueno.orcawear.model.SendStatus
+import dev.kueno.orcawear.model.SyncState
+import dev.kueno.orcawear.network.BridgeAutomationResult
+import dev.kueno.orcawear.network.BridgeStatusResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -161,5 +167,77 @@ class ChatRepositoryTest {
         val (plainText, plainActionId) = ChatRepository.retryDispatchArgs(failedPlain)
         assertEquals("Status deploy?", plainText)
         assertNull(plainActionId)
+    }
+
+    @Test
+    fun `applyStatusResult maps success snapshot to SUCCESS state`() {
+        val snapshot = BridgeStatusSnapshot(
+            host = "pc-local",
+            agents = listOf(RemoteAgentStatus(id = "a1", name = "Cola", state = "running"))
+        )
+
+        val state = ChatRepository.applyStatusResult(BridgeStatusResult.Success(snapshot), "")
+
+        assertEquals(SyncState.SUCCESS, state.syncState)
+        assertEquals(snapshot, state.snapshot)
+        assertNull(state.errorMessage)
+    }
+
+    @Test
+    fun `applyStatusResult maps demo mode and failure to ERROR with concise message`() {
+        val demo = ChatRepository.applyStatusResult(BridgeStatusResult.DemoMode, "mode demo")
+        assertEquals(SyncState.ERROR, demo.syncState)
+        assertEquals("mode demo", demo.errorMessage)
+        assertNull(demo.snapshot)
+
+        val failure = ChatRepository.applyStatusResult(BridgeStatusResult.Failure("HTTP 500"), "500")
+        assertEquals(SyncState.ERROR, failure.syncState)
+        assertEquals("500", failure.errorMessage)
+        assertNull(failure.snapshot)
+    }
+
+    @Test
+    fun `applyAutomationResult marks queued automation as last triggered and keeps running set for finally`() {
+        val current = BridgeStatusUiState(runningAutomationIds = setOf("deploy"))
+
+        val next = ChatRepository.applyAutomationResult(
+            current = current,
+            automationId = "deploy",
+            result = BridgeAutomationResult.Queued("deploy"),
+            errorMessage = ""
+        )
+
+        assertEquals(SyncState.SUCCESS, next.syncState)
+        assertEquals("deploy", next.lastTriggeredAutomationId)
+        assertNull(next.errorMessage)
+        // runningAutomationIds is cleared by the caller in finally, not by the mapper.
+        assertEquals(setOf("deploy"), next.runningAutomationIds)
+    }
+
+    @Test
+    fun `applyAutomationResult maps failure to ERROR and preserves previous trigger`() {
+        val current = BridgeStatusUiState(
+            runningAutomationIds = setOf("deploy"),
+            lastTriggeredAutomationId = "old-run"
+        )
+
+        val next = ChatRepository.applyAutomationResult(
+            current = current,
+            automationId = "deploy",
+            result = BridgeAutomationResult.Failure("HTTP 429"),
+            errorMessage = "429"
+        )
+
+        assertEquals(SyncState.ERROR, next.syncState)
+        assertEquals("429", next.errorMessage)
+        assertEquals("old-run", next.lastTriggeredAutomationId)
+        assertEquals(setOf("deploy"), next.runningAutomationIds)
+    }
+
+    @Test
+    fun `conciseErrorReason extracts http status and truncates long reasons`() {
+        assertEquals("502", ChatRepository.conciseErrorReason("HTTP 502"))
+        assertEquals("koneksi gagal", ChatRepository.conciseErrorReason("  koneksi   gagal  "))
+        assertEquals(24, ChatRepository.conciseErrorReason("a".repeat(40)).length)
     }
 }
