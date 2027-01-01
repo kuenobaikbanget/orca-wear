@@ -320,11 +320,21 @@ Configure a multi-member group chat by setting `"kind": "group"` (or
 - **ntfy wire format:** replies publish with `Title: <display_name>`,
   `Tags: sender:<MemberName>`, and body prefixed with `**<MemberName>:** <text>`
   so both the Wear OS app (speaker labels) and plain ntfy clients render cleanly.
+- **Bot-group CLI fallback (`agent_unavailable`) & optional `send_session_id`:**
+  - Orca CLI refuses `orca agent send` directly on `bot-group-member-*` sessions
+    (`agent_unavailable`: belongs to a bot group), while `orca agent read` still
+    works for polling. When `orca agent send` hits that refusal, the bridge
+    automatically resolves the member's open Home Chat (`orca bot chats --bot <bot_name>`),
+    dispatches with `[Grup <display_name> via Orca Wear]` context, and leaves the
+    `GroupMemberPoller` baseline for `bot-group-member-*` untouched.
+  - You may also set `"send_session_id": "home"` (or an explicit session id) on
+    a member to route outbound sends directly while continuing to poll `session_id`.
 - **Optional group member poller (`poll_interval_seconds > 0`):** runs in a
   background daemon thread, periodically polling `orca agent read` on member
   sessions to catch autonomous group replies initiated outside the watch. Seeds
-  last-seen message fingerprints on startup (zero history spam) and deduplicates
-  against direct watch-triggered turns so replies never double-post.
+  last-seen message fingerprints on startup (zero history spam), ignores Orca's
+  `NO_REPLY` silence sentinel, and deduplicates against direct watch-triggered
+  turns so replies never double-post.
 
 ### `command`
 

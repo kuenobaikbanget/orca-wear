@@ -86,14 +86,15 @@ internal enum class SwipeLayer {
     CHAT,
     VOICE_CONFIRM,
     KEYBOARD,
+    GROUP_TARGET_PICKER,
     STATUS_AUTOMATIONS,
     BOT_SWITCHER
 }
 
 /**
  * Pure layer resolution for [OrcaWearApp], extracted so the priority order
- * (voice confirm > keyboard > status/automations > bot switcher > chat) is
- * unit-testable.
+ * (voice confirm > keyboard > group target picker > status/automations >
+ * bot switcher > chat) is unit-testable.
  */
 internal fun resolveSwipeLayer(
     pendingVoiceConfirmText: String?,
@@ -101,6 +102,7 @@ internal fun resolveSwipeLayer(
 ): SwipeLayer = when {
     pendingVoiceConfirmText != null -> SwipeLayer.VOICE_CONFIRM
     activeSheet == ActiveSheet.KEYBOARD_INPUT -> SwipeLayer.KEYBOARD
+    activeSheet == ActiveSheet.GROUP_TARGET_PICKER -> SwipeLayer.GROUP_TARGET_PICKER
     activeSheet == ActiveSheet.STATUS_AUTOMATIONS -> SwipeLayer.STATUS_AUTOMATIONS
     activeSheet == ActiveSheet.BOT_SWITCHER -> SwipeLayer.BOT_SWITCHER
     else -> SwipeLayer.CHAT
@@ -175,6 +177,8 @@ private val VoiceConfirmCardShape = RoundedCornerShape(16.dp)
 
 private val ActionPillShape = RoundedCornerShape(14.dp)
 
+private val GroupTargetRowShape = RoundedCornerShape(22.dp)
+
 private val TopFadeBrush = Brush.verticalGradient(
     colors = listOf(
         OrcaColors.PureBlack,
@@ -198,6 +202,10 @@ fun OrcaWearApp(
     onLaunchSystemKeyboard: (String?) -> Unit,
     onOpenBotSwitcher: () -> Unit,
     onOpenKeyboardSheet: () -> Unit,
+    onOpenGroupTargetPicker: () -> Unit = {},
+    onSelectGroupTarget: (String) -> Unit = {},
+    onSyncGroupTarget: (String) -> Unit = {},
+    onCyclePendingVoiceTarget: () -> Unit = {},
     onOpenStatusAutomations: () -> Unit,
     onRefreshBridgeStatus: () -> Unit,
     onTriggerAutomation: (String) -> Unit,
@@ -240,6 +248,7 @@ fun OrcaWearApp(
                 SwipeLayer.CHAT -> onOpenBotSwitcher()
                 SwipeLayer.VOICE_CONFIRM -> onCancelPendingVoice()
                 SwipeLayer.KEYBOARD -> onDismissSheet()
+                SwipeLayer.GROUP_TARGET_PICKER -> onDismissSheet()
                 SwipeLayer.STATUS_AUTOMATIONS -> onOpenBotSwitcher()
                 SwipeLayer.BOT_SWITCHER -> onExitApp()
             }
@@ -304,9 +313,10 @@ fun OrcaWearApp(
                         } else {
                             ChatThreadScreen(
                                 state = state,
-                                onLaunchVoice = { onLaunchVoice(null) },
+                                onLaunchVoice = { onLaunchVoice(state.selectedGroupTarget) },
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
+                                onOpenGroupTargetPicker = onOpenGroupTargetPicker,
                                 onRetryMessage = onRetryMessage,
                                 onTriggerAction = onTriggerAction,
                                 onOpenImage = onOpenImage
@@ -318,17 +328,23 @@ fun OrcaWearApp(
                         if (isBackground) {
                             ChatThreadScreen(
                                 state = state,
-                                onLaunchVoice = { onLaunchVoice(null) },
+                                onLaunchVoice = { onLaunchVoice(state.selectedGroupTarget) },
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
+                                onOpenGroupTargetPicker = onOpenGroupTargetPicker,
                                 onRetryMessage = onRetryMessage,
                                 onTriggerAction = onTriggerAction,
                                 onOpenImage = onOpenImage
                             )
                         } else {
+                            val pendingText = state.pendingVoiceConfirmText.orEmpty()
+                            val activeConfirmTarget = extractLeadingGroupMention(pendingText, state.activeBot)
+                                ?: state.selectedGroupTarget
                             VoiceConfirmOverlay(
                                 bot = state.activeBot,
-                                recognizedText = state.pendingVoiceConfirmText.orEmpty(),
+                                recognizedText = pendingText,
+                                selectedGroupTarget = activeConfirmTarget,
+                                onCycleGroupTarget = onCyclePendingVoiceTarget,
                                 onConfirm = onConfirmPendingVoice,
                                 onCancel = onCancelPendingVoice
                             )
@@ -339,9 +355,10 @@ fun OrcaWearApp(
                         if (isBackground) {
                             ChatThreadScreen(
                                 state = state,
-                                onLaunchVoice = { onLaunchVoice(null) },
+                                onLaunchVoice = { onLaunchVoice(state.selectedGroupTarget) },
                                 onOpenBotSwitcher = onOpenBotSwitcher,
                                 onOpenKeyboardSheet = onOpenKeyboardSheet,
+                                onOpenGroupTargetPicker = onOpenGroupTargetPicker,
                                 onRetryMessage = onRetryMessage,
                                 onTriggerAction = onTriggerAction,
                                 onOpenImage = onOpenImage
@@ -349,9 +366,33 @@ fun OrcaWearApp(
                         } else {
                             KeyboardInputSheet(
                                 bot = state.activeBot,
+                                initialSelectedMention = state.selectedGroupTarget,
+                                onSelectGroupTarget = onSyncGroupTarget,
                                 onQuickReply = onQuickReply,
                                 onOpenSystemKeyboard = onLaunchSystemKeyboard,
                                 onOpenVoiceWithMention = onLaunchVoice,
+                                onDismiss = onDismissSheet
+                            )
+                        }
+                    }
+
+                    SwipeLayer.GROUP_TARGET_PICKER -> {
+                        if (isBackground) {
+                            ChatThreadScreen(
+                                state = state,
+                                onLaunchVoice = { onLaunchVoice(state.selectedGroupTarget) },
+                                onOpenBotSwitcher = onOpenBotSwitcher,
+                                onOpenKeyboardSheet = onOpenKeyboardSheet,
+                                onOpenGroupTargetPicker = onOpenGroupTargetPicker,
+                                onRetryMessage = onRetryMessage,
+                                onTriggerAction = onTriggerAction,
+                                onOpenImage = onOpenImage
+                            )
+                        } else {
+                            GroupMemberPickerSheet(
+                                bot = state.activeBot,
+                                selectedTarget = state.selectedGroupTarget,
+                                onSelectTarget = onSelectGroupTarget,
                                 onDismiss = onDismissSheet
                             )
                         }
@@ -444,11 +485,13 @@ private fun ChatThreadScreen(
     onLaunchVoice: () -> Unit,
     onOpenBotSwitcher: () -> Unit,
     onOpenKeyboardSheet: () -> Unit,
+    onOpenGroupTargetPicker: () -> Unit,
     onRetryMessage: (String) -> Unit,
     onTriggerAction: (String, ChatAction) -> Unit,
     onOpenImage: (String, String?) -> Unit
 ) {
     val showThinking = state.isSending || state.isAwaitingReply
+    val showGroupTargetChip = state.activeBot.isGroup && state.selectedGroupTarget != null
 
     // Park the list on the newest item from the very first frame: remounting the
     // thread (returning from the bot switcher / keyboard / voice-confirm layers)
@@ -546,7 +589,12 @@ private fun ChatThreadScreen(
                     avatarVersion = state.avatarVersion,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = 48.dp, bottom = 58.dp, start = 20.dp, end = 20.dp)
+                        .padding(
+                            top = 48.dp,
+                            bottom = if (showGroupTargetChip) 84.dp else 58.dp,
+                            start = 20.dp,
+                            end = 20.dp
+                        )
                 )
             } else {
                 ScalingLazyColumn(
@@ -555,7 +603,7 @@ private fun ChatThreadScreen(
                     anchorType = ScalingLazyListAnchorType.ItemStart,
                     contentPadding = PaddingValues(
                         top = 66.dp,
-                        bottom = 78.dp,
+                        bottom = if (showGroupTargetChip) 106.dp else 78.dp,
                         start = 16.dp,
                         end = 16.dp
                     ),
@@ -638,9 +686,17 @@ private fun ChatThreadScreen(
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
                     .background(BottomFadeBrush)
-                    .padding(top = 12.dp, bottom = 20.dp, start = 20.dp, end = 20.dp)
+                    .padding(
+                        top = 12.dp,
+                        bottom = if (showGroupTargetChip) 16.dp else 20.dp,
+                        start = 20.dp,
+                        end = 20.dp
+                    )
             ) {
                 BottomVoiceActionDock(
+                    activeBot = state.activeBot,
+                    selectedGroupTarget = if (showGroupTargetChip) state.selectedGroupTarget else null,
+                    onOpenGroupTargetPicker = onOpenGroupTargetPicker,
                     onLaunchVoice = onLaunchVoice,
                     onOpenKeyboardSheet = onOpenKeyboardSheet
                 )
@@ -1256,57 +1312,282 @@ private fun PulsingThinkingDot(alphaState: State<Float>) {
 }
 
 @Composable
+private fun GroupTargetChip(
+    bot: BotConfig,
+    targetToken: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isAll = targetToken.equals("@all", ignoreCase = true)
+    val accent = remember(bot.members, targetToken, isAll) {
+        if (isAll) {
+            OrcaColors.PrimaryWhite
+        } else {
+            resolveMemberAccentColor(bot, targetToken.removePrefix("@"))
+        }
+    }
+    val label = remember(targetToken) { formatGroupTargetChipLabel(targetToken) }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = modifier
+            .clip(CircleShape)
+            .background(OrcaColors.CardSurface)
+            .border(1.dp, accent.copy(alpha = 0.55f), CircleShape)
+            .wearPressClickable(onClick = onClick)
+            .padding(start = 8.dp, end = 7.dp, top = 3.dp, bottom = 3.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(5.dp)
+                .clip(CircleShape)
+                .background(accent)
+        )
+        Text(
+            text = label,
+            color = if (isAll) OrcaColors.TextPrimary else accent,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 96.dp)
+        )
+        Icon(
+            painter = painterResource(id = R.drawable.ic_chevron_down),
+            contentDescription = "Pilih target grup",
+            tint = OrcaColors.TextSecondary,
+            modifier = Modifier.size(11.dp)
+        )
+    }
+}
+
+@Composable
+private fun GroupMemberPickerSheet(
+    bot: BotConfig,
+    selectedTarget: String?,
+    onSelectTarget: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
+    val focusRequester = remember { FocusRequester() }
+    val options = remember(bot.isGroup, bot.members) { buildGroupMentionOptions(bot) }
+
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    Scaffold(
+        positionIndicator = { PositionIndicator(scalingLazyListState = listState) },
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OrcaColors.PureBlack)
+    ) {
+        ScalingLazyColumn(
+            state = listState,
+            autoCentering = null,
+            anchorType = ScalingLazyListAnchorType.ItemStart,
+            contentPadding = PaddingValues(top = 24.dp, bottom = 36.dp, start = 16.dp, end = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .fillMaxSize()
+                .rotaryScrollable(
+                    behavior = RotaryScrollableDefaults.behavior(scrollableState = listState),
+                    focusRequester = focusRequester
+                )
+        ) {
+            item(key = "header") {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(bottom = 2.dp)
+                ) {
+                    Text(
+                        text = "Kirim ke siapa?",
+                        color = OrcaColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = bot.name,
+                        color = OrcaColors.TextMuted,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            items(items = options, key = { it.token }) { option ->
+                val isAll = option.token.equals("@all", ignoreCase = true)
+                val isSelected = selectedTarget.equals(option.token, ignoreCase = true)
+                val displayName = if (isAll) "Semua" else option.token.removePrefix("@")
+                val subtitle = if (isAll) "@all · semua anggota" else option.token
+                val accent = remember(option.accentHex, option.token, bot.members, isAll) {
+                    if (isAll) {
+                        OrcaColors.PrimaryWhite
+                    } else if (!option.accentHex.isNullOrBlank()) {
+                        parseHexColor(option.accentHex)
+                    } else {
+                        resolveMemberAccentColor(bot, option.token.removePrefix("@"))
+                    }
+                }
+                val bgColor = if (isSelected) {
+                    OrcaColors.SecondaryButtonSurface
+                } else {
+                    OrcaColors.CardSurface
+                }
+                val borderColor = if (isSelected) {
+                    accent.copy(alpha = 0.85f)
+                } else {
+                    OrcaColors.BotBorder
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(GroupTargetRowShape)
+                        .background(bgColor)
+                        .border(1.dp, borderColor, GroupTargetRowShape)
+                        .wearPressClickable(onClick = { onSelectTarget(option.token) })
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(accent.copy(alpha = if (isAll) 0.16f else 0.22f))
+                            .border(1.dp, accent.copy(alpha = 0.6f), CircleShape)
+                    ) {
+                        Text(
+                            text = if (isAll) "@" else displayName.first().uppercaseChar().toString(),
+                            color = accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = displayName,
+                            color = OrcaColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = subtitle,
+                            color = OrcaColors.TextSecondary,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (isSelected) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_check),
+                            contentDescription = "Terpilih",
+                            tint = accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            item(key = "close") {
+                Spacer(modifier = Modifier.height(2.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(OrcaColors.SecondaryButtonSurface)
+                        .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
+                        .wearPressClickable(onClick = onDismiss)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_close),
+                        contentDescription = "Tutup",
+                        tint = OrcaColors.TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun BottomVoiceActionDock(
+    activeBot: BotConfig,
+    selectedGroupTarget: String?,
+    onOpenGroupTargetPicker: () -> Unit,
     onLaunchVoice: () -> Unit,
     onOpenKeyboardSheet: () -> Unit
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        // Primary dominant white voice pill
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-            modifier = Modifier
-                .height(38.dp)
-                .clip(CircleShape)
-                .background(OrcaColors.PrimaryWhite)
-                .wearPressClickable(onClick = onLaunchVoice)
-                .padding(horizontal = 16.dp)
-        ) {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_mic),
-                contentDescription = "Bicara",
-                tint = OrcaColors.PureBlack,
-                modifier = Modifier.size(17.dp)
-            )
-            Spacer(modifier = Modifier.width(5.dp))
-            Text(
-                text = "Bicara",
-                color = OrcaColors.PureBlack,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
+        if (selectedGroupTarget != null) {
+            GroupTargetChip(
+                bot = activeBot,
+                targetToken = selectedGroupTarget,
+                onClick = onOpenGroupTargetPicker
             )
         }
-
-        // Secondary compact dark circular keyboard button
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(OrcaColors.SecondaryButtonSurface)
-                .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
-                .wearPressClickable(onClick = onOpenKeyboardSheet)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_keyboard),
-                contentDescription = "Keyboard & balasan cepat",
-                tint = OrcaColors.TextPrimary,
-                modifier = Modifier.size(18.dp)
-            )
+            // Primary dominant white voice pill
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .height(38.dp)
+                    .clip(CircleShape)
+                    .background(OrcaColors.PrimaryWhite)
+                    .wearPressClickable(onClick = onLaunchVoice)
+                    .padding(horizontal = 16.dp)
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_mic),
+                    contentDescription = "Bicara",
+                    tint = OrcaColors.PureBlack,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "Bicara",
+                    color = OrcaColors.PureBlack,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+
+            // Secondary compact dark circular keyboard button
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(OrcaColors.SecondaryButtonSurface)
+                    .border(1.dp, OrcaColors.SubtleBorder, CircleShape)
+                    .wearPressClickable(onClick = onOpenKeyboardSheet)
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_keyboard),
+                    contentDescription = "Keyboard & balasan cepat",
+                    tint = OrcaColors.TextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }
@@ -1315,6 +1596,8 @@ private fun BottomVoiceActionDock(
 private fun VoiceConfirmOverlay(
     bot: BotConfig,
     recognizedText: String,
+    selectedGroupTarget: String?,
+    onCycleGroupTarget: () -> Unit,
     onConfirm: () -> Unit,
     onCancel: () -> Unit
 ) {
@@ -1346,7 +1629,7 @@ private fun VoiceConfirmOverlay(
                     scaleX = scale
                     scaleY = scale
                 }
-                .padding(horizontal = 22.dp, vertical = 24.dp)
+                .padding(horizontal = 22.dp, vertical = 20.dp)
         ) {
             Text(
                 text = "Kirim ke ${bot.name}?",
@@ -1354,6 +1637,14 @@ private fun VoiceConfirmOverlay(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium
             )
+            if (bot.isGroup && selectedGroupTarget != null) {
+                Spacer(modifier = Modifier.height(5.dp))
+                GroupTargetChip(
+                    bot = bot,
+                    targetToken = selectedGroupTarget,
+                    onClick = onCycleGroupTarget
+                )
+            }
             Spacer(modifier = Modifier.height(8.dp))
             Box(
                 modifier = Modifier

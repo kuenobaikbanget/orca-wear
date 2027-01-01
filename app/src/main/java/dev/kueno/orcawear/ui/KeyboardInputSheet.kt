@@ -80,6 +80,148 @@ internal fun buildGroupMentionOptions(bot: BotConfig): List<GroupMentionOption> 
 }
 
 /**
+ * Resolves the default `@mention` target token for a group chat (configured
+ * `defaultMember` matched by id/name, else the first member). Returns `null`
+ * for 1-to-1 bots or groups with no members. Pure for unit tests.
+ */
+internal fun resolveDefaultGroupTarget(bot: BotConfig): String? {
+    if (!bot.isGroup || bot.members.isEmpty()) return null
+    val configured = bot.defaultMember?.trim().orEmpty()
+    val matched = if (configured.isNotEmpty()) {
+        bot.members.firstOrNull { member ->
+            member.id.equals(configured, ignoreCase = true) ||
+                member.name.equals(configured, ignoreCase = true)
+        }
+    } else {
+        null
+    }
+    val chosen = matched ?: bot.members.first()
+    return "@${chosen.name}"
+}
+
+/**
+ * Validates [preferredToken] against the group's available targets (`@Member`
+ * or `@all`), falling back to [resolveDefaultGroupTarget] when unset or stale.
+ * Always returns `null` for 1-to-1 bots. Pure for unit tests.
+ */
+internal fun resolveSelectedGroupTarget(bot: BotConfig, preferredToken: String?): String? {
+    val options = buildGroupMentionOptions(bot)
+    if (options.isEmpty()) return null
+    val clean = preferredToken?.trim().orEmpty()
+    if (clean.isNotEmpty()) {
+        val exact = options.firstOrNull { it.token.equals(clean, ignoreCase = true) }
+        if (exact != null) return exact.token
+        val withoutAt = clean.removePrefix("@")
+        val byMemberId = bot.members.firstOrNull { member ->
+            member.id.equals(withoutAt, ignoreCase = true) ||
+                member.name.equals(withoutAt, ignoreCase = true)
+        }
+        if (byMemberId != null) return "@${byMemberId.name}"
+    }
+    return resolveDefaultGroupTarget(bot)
+}
+
+/**
+ * Advances to the next group target option (`@Tiko` -> `@Pixa` -> `@all` -> `@Tiko`).
+ * Returns `null` for 1-to-1 bots. Pure for unit tests.
+ */
+internal fun cycleGroupTarget(bot: BotConfig, currentToken: String?): String? {
+    val options = buildGroupMentionOptions(bot)
+    if (options.isEmpty()) return null
+    val current = resolveSelectedGroupTarget(bot, currentToken)
+    val idx = options.indexOfFirst { it.token.equals(current, ignoreCase = true) }
+    val nextIdx = if (idx < 0) 0 else (idx + 1) % options.size
+    return options[nextIdx].token
+}
+
+/** Compact pill display label for a group target token (`@all` -> `@All`). Pure for unit tests. */
+internal fun formatGroupTargetChipLabel(token: String?): String {
+    val clean = token?.trim().orEmpty()
+    if (clean.equals("@all", ignoreCase = true)) return "@All"
+    return clean
+}
+
+/**
+ * Extracts a leading known group mention (`@Tiko`, `@tiko`, `@pixa`, `@all`)
+ * from [text] and returns its canonical option token, or `null` when [text]
+ * does not begin with a known group target. Pure for unit tests.
+ */
+internal fun extractLeadingGroupMention(text: String, bot: BotConfig): String? {
+    val trimmed = text.trim()
+    if (!bot.isGroup || bot.members.isEmpty() || !trimmed.startsWith("@")) return null
+    val afterAt = trimmed.substring(1)
+    if (afterAt.isEmpty()) return null
+
+    // Check multi-word member names longest-first, then single-token member id/name or @all.
+    val candidates = buildList {
+        bot.members.forEach { member ->
+            add(member.name to "@${member.name}")
+            if (!member.id.equals(member.name, ignoreCase = true)) {
+                add(member.id to "@${member.name}")
+            }
+        }
+        if (bot.members.size > 1) {
+            add("all" to "@all")
+        }
+    }.sortedByDescending { it.first.length }
+
+    for ((alias, canonical) in candidates) {
+        if (afterAt.startsWith(alias, ignoreCase = true)) {
+            val endIdx = alias.length
+            if (endIdx == afterAt.length || afterAt[endIdx].isWhitespace() || afterAt[endIdx] in ",:;") {
+                return canonical
+            }
+        }
+    }
+    return null
+}
+
+/**
+ * Replaces any leading known group `@mention` in [text] with [targetToken], or
+ * prepends [targetToken] if none is present. Pure for unit tests.
+ */
+internal fun replaceOrApplyGroupMention(
+    targetToken: String?,
+    text: String,
+    bot: BotConfig
+): String {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return ""
+    val cleanTarget = targetToken?.trim().orEmpty()
+    if (cleanTarget.isEmpty()) return trimmed
+
+    if (bot.isGroup && bot.members.isNotEmpty() && trimmed.startsWith("@")) {
+        val afterAt = trimmed.substring(1)
+        val aliases = buildList {
+            bot.members.forEach { member ->
+                add(member.name)
+                if (!member.id.equals(member.name, ignoreCase = true)) {
+                    add(member.id)
+                }
+            }
+            if (bot.members.size > 1) {
+                add("all")
+            }
+        }.sortedByDescending { it.length }
+
+        for (alias in aliases) {
+            if (afterAt.startsWith(alias, ignoreCase = true)) {
+                val endIdx = alias.length
+                if (endIdx == afterAt.length) {
+                    return cleanTarget
+                }
+                val boundary = afterAt[endIdx]
+                if (boundary.isWhitespace() || boundary in ",:;") {
+                    val remainder = afterAt.substring(endIdx).trimStart(' ', '\t', ',', ':', ';')
+                    return if (remainder.isEmpty()) cleanTarget else "$cleanTarget $remainder"
+                }
+            }
+        }
+    }
+    return applyMentionPrefix(cleanTarget, trimmed)
+}
+
+/**
  * Prepends [mentionToken] (e.g. `@Pixa` or `@all`) to [text] unless [mentionToken]
  * is blank or [text] already begins with an explicit `@` mention. Pure for unit tests.
  */
@@ -99,6 +241,8 @@ private val QuickReplyShape = RoundedCornerShape(22.dp)
 @Composable
 fun KeyboardInputSheet(
     bot: BotConfig,
+    initialSelectedMention: String? = null,
+    onSelectGroupTarget: (String) -> Unit = {},
     onQuickReply: (String) -> Unit,
     onOpenSystemKeyboard: (String?) -> Unit,
     onOpenVoiceWithMention: (String?) -> Unit = {},
@@ -108,7 +252,15 @@ fun KeyboardInputSheet(
     val focusRequester = remember { FocusRequester() }
     val quickReplies = bot.quickReplies.ifEmpty { DEFAULT_QUICK_REPLIES }
     val mentionOptions = remember(bot.isGroup, bot.members) { buildGroupMentionOptions(bot) }
-    var selectedMention by remember(bot.id) { mutableStateOf<String?>(null) }
+    var selectedMention by remember(bot.id, initialSelectedMention) {
+        mutableStateOf(
+            if (mentionOptions.isNotEmpty()) {
+                resolveSelectedGroupTarget(bot, initialSelectedMention)
+            } else {
+                null
+            }
+        )
+    }
 
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
@@ -190,7 +342,8 @@ fun KeyboardInputSheet(
                                             .border(1.dp, borderColor, CircleShape)
                                             .wearPressClickable(
                                                 onClick = {
-                                                    selectedMention = if (isSelected) null else option.token
+                                                    selectedMention = option.token
+                                                    onSelectGroupTarget(option.token)
                                                 }
                                             )
                                             .padding(horizontal = 9.dp, vertical = 6.dp)

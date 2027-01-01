@@ -111,6 +111,10 @@ class MainActivity : ComponentActivity() {
                     onLaunchSystemKeyboard = ::launchSystemKeyboard,
                     onOpenBotSwitcher = { viewModel.openSheet(ActiveSheet.BOT_SWITCHER) },
                     onOpenKeyboardSheet = { viewModel.openSheet(ActiveSheet.KEYBOARD_INPUT) },
+                    onOpenGroupTargetPicker = { viewModel.openSheet(ActiveSheet.GROUP_TARGET_PICKER) },
+                    onSelectGroupTarget = { token -> viewModel.selectGroupTarget(token, closeSheet = true) },
+                    onSyncGroupTarget = { token -> viewModel.selectGroupTarget(token, closeSheet = false) },
+                    onCyclePendingVoiceTarget = viewModel::cyclePendingVoiceGroupTarget,
                     onOpenStatusAutomations = { viewModel.openSheet(ActiveSheet.STATUS_AUTOMATIONS) },
                     onRefreshBridgeStatus = viewModel::refreshBridgeStatus,
                     onTriggerAutomation = viewModel::triggerAutomation,
@@ -207,7 +211,15 @@ class MainActivity : ComponentActivity() {
         val uiState = viewModel.uiState.value
         val activeBot = uiState.activeBot
         voiceTargetBotId = activeBot.id
-        voiceMentionPrefix = mentionPrefix?.trim()?.ifBlank { null }
+        // In group chats, default to the currently selected member target (@Tiko / @Pixa / @all)
+        // unless an explicit mention prefix was passed. 1-to-1 bots keep null.
+        val effectiveMention = mentionPrefix?.trim()?.ifBlank { null }
+            ?: if (activeBot.isGroup && activeBot.members.isNotEmpty()) {
+                uiState.selectedGroupTarget
+            } else {
+                null
+            }
+        voiceMentionPrefix = effectiveMention
         val promptTarget = voiceMentionPrefix ?: activeBot.name
         // Flag the transient external input BEFORE launching so the imminent
         // onStop() is treated as a short transition (no FGS/socket churn).

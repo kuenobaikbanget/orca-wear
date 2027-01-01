@@ -3573,5 +3573,215 @@ class GroupNotifyAndClientConfigTest(unittest.TestCase):
         self.assertNotIn("orca_bin", serialized)
 
 
+class GroupBotAgentUnavailableFallbackTest(unittest.TestCase):
+
+    def test_is_bot_group_send_error_matching(self):
+        exact_orca_error = (
+            'orca exited 1: {"ok": false, "error": {"code": "agent_unavailable", '
+            '"message": "Agent bot-group-member-a8098a6a belongs to a bot group. '
+            'The CLI can\'t send to bot group conversations."}}'
+        )
+        self.assertTrue(bridge._is_bot_group_send_error(exact_orca_error))
+        self.assertTrue(
+            bridge._is_bot_group_send_error(
+                'orca exited 1: {"error": {"code": "agent_unavailable"}}',
+                session_id="bot-group-member-1234",
+            )
+        )
+        self.assertFalse(
+            bridge._is_bot_group_send_error(
+                'orca exited 1: {"error": {"code": "agent_unavailable", "message": "not open"}}',
+                session_id="regular-session-1234",
+            )
+        )
+        self.assertFalse(
+            bridge._is_bot_group_send_error(
+                "orca exited 1: connection refused",
+                session_id="bot-group-member-1234",
+            )
+        )
+
+    def test_bot_group_agent_unavailable_falls_back_to_home_chat_and_preserves_poller(self):
+        MockNtfyHandler.reset()
+        ntfy_server, ntfy_port = start_server(MockNtfyHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                calls_log = os.path.join(tmp, "calls.jsonl")
+                fake_orca = write_fake_orca(tmp, "\n".join([
+                    "import json, sys",
+                    "args = sys.argv[1:]",
+                    "with open(%r, 'a', encoding='utf-8') as f:" % calls_log,
+                    "    f.write(json.dumps(args) + '\\n')",
+                    "if args[:2] == ['agent', 'send']:",
+                    "    sid = args[2]",
+                    "    if sid.startswith('bot-group-member-'):",
+                    "        print(json.dumps({",
+                    "            'ok': False,",
+                    "            'error': {",
+                    "                'code': 'agent_unavailable',",
+                    "                'message': 'Agent ' + sid + ' belongs to a bot group. The CLI can\\'t send to bot group conversations.',",
+                    "            },",
+                    "        }))",
+                    "        sys.exit(1)",
+                    "    print(json.dumps({'ok': True, 'result': {'requestId': 'req-' + sid}}))",
+                    "elif args[:2] == ['bot', 'chats']:",
+                    "    bot_name = args[args.index('--bot') + 1]",
+                    "    home_id = 'home-' + bot_name.lower()",
+                    "    print(json.dumps({'ok': True, 'result': {'chats': [",
+                    "        {'id': 'bot-group-member-' + bot_name.lower(), 'title': 'Assembit', 'home': False, 'closed': False},",
+                    "        {'id': home_id, 'title': 'Home', 'home': True, 'homeOf': 'owner', 'closed': False},",
+                    "    ]}}))",
+                    "elif args[:2] == ['agent', 'wait']:",
+                    "    print(json.dumps({'ok': True}))",
+                    "elif args[:2] == ['agent', 'read']:",
+                    "    sid = args[2]",
+                    "    if sid.startswith('bot-group-member-'):",
+                    "        print(json.dumps({'ok': True, 'result': {'entries': [",
+                    "            {'id': 'grp-old', 'kind': 'message', 'role': 'assistant', 'text': 'Old desktop group msg'}",
+                    "        ]}}))",
+                    "    elif sid == 'home-tiko':",
+                    "        print(json.dumps({'ok': True, 'result': {'entries': [",
+                    "            {'id': 'h1', 'kind': 'message', 'role': 'assistant', 'text': 'Siap dari Tiko Home!'}",
+                    "        ]}}))",
+                    "    elif sid == 'home-pixa':",
+                    "        print(json.dumps({'ok': True, 'result': {'entries': [",
+                    "            {'id': 'h2', 'kind': 'message', 'role': 'assistant', 'text': 'Siap dari Pixa Home!'}",
+                    "        ]}}))",
+                ]))
+
+                config = make_config(ntfy_port)
+                config["bots"]["assembit"] = make_group_bot_cfg(
+                    orca_bin=fake_orca, poll_interval_seconds=60
+                )
+                poller = bridge.GroupMemberPoller(config)
+                # Seed baseline from bot-group-member-* (zero spam)
+                self.assertEqual([], poller.poll_once(force=True))
+                self.assertEqual(0, len(MockNtfyHandler.received))
+
+                # 1) Direct @Tiko message triggers fallback to Tiko's Home Chat
+                bridge.process_webhook(
+                    config,
+                    {"bot": "assembit", "via": "voice", "text": "@Tiko cek backlog"},
+                    group_poller=poller,
+                )
+                self.assertEqual(1, len(MockNtfyHandler.received))
+                msg = MockNtfyHandler.received[0]
+                self.assertEqual("Assembit", msg["title"])
+                self.assertEqual("**Tiko:** Siap dari Tiko Home!", msg["body"])
+                self.assertEqual("sender:Tiko", msg["headers"].get("Tags"))
+
+                # Poller next sweep MUST NOT re-publish 'Old desktop group msg'
+                self.assertEqual([], poller.poll_once(force=True))
+                self.assertEqual(1, len(MockNtfyHandler.received))
+
+                # 2) @all fans out to both Tiko and Pixa via Home Chat fallback
+                MockNtfyHandler.reset()
+                bridge.process_webhook(
+                    config,
+                    {"bot": "assembit", "via": "voice", "text": "@all laporan cepat"},
+                    group_poller=poller,
+                )
+                self.assertEqual(2, len(MockNtfyHandler.received))
+                bodies = sorted(m["body"] for m in MockNtfyHandler.received)
+                self.assertEqual(
+                    ["**Pixa:** Siap dari Pixa Home!", "**Tiko:** Siap dari Tiko Home!"],
+                    bodies,
+                )
+
+                # Verify the fallback prompt carried group context
+                with open(calls_log, encoding="utf-8") as handle:
+                    logged = [json.loads(line) for line in handle if line.strip()]
+                home_sends = [
+                    c for c in logged
+                    if c[:2] == ["agent", "send"] and c[2].startswith("home-")
+                ]
+                self.assertEqual(3, len(home_sends))
+                self.assertTrue(
+                    all("[Grup Assembit via Orca Wear]" in c[3] for c in home_sends)
+                )
+        finally:
+            ntfy_server.shutdown()
+            ntfy_server.server_close()
+
+    def test_explicit_send_session_id_skips_group_send_and_stays_hidden_in_client_config(self):
+        MockNtfyHandler.reset()
+        ntfy_server, ntfy_port = start_server(MockNtfyHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                calls_log = os.path.join(tmp, "calls.jsonl")
+                fake_orca = write_fake_orca(tmp, "\n".join([
+                    "import json, sys",
+                    "args = sys.argv[1:]",
+                    "with open(%r, 'a', encoding='utf-8') as f:" % calls_log,
+                    "    f.write(json.dumps(args) + '\\n')",
+                    "if args[:2] == ['bot', 'chats']:",
+                    "    print(json.dumps({'ok': True, 'result': {'chats': [",
+                    "        {'id': 'home-tiko', 'home': True, 'homeOf': 'owner', 'closed': False}",
+                    "    ]}}))",
+                    "elif args[:2] == ['agent', 'send']:",
+                    "    print(json.dumps({'ok': True, 'result': {'requestId': 'req-1'}}))",
+                    "elif args[:2] == ['agent', 'wait']:",
+                    "    print(json.dumps({'ok': True}))",
+                    "elif args[:2] == ['agent', 'read']:",
+                    "    print(json.dumps({'ok': True, 'result': {'entries': [",
+                    "        {'id': 'h1', 'kind': 'message', 'role': 'assistant', 'text': 'Langsung Home!'}",
+                    "    ]}}))",
+                ]))
+                config = make_config(ntfy_port)
+                group_cfg = make_group_bot_cfg(orca_bin=fake_orca)
+                group_cfg["members"][0]["send_session_id"] = "home"
+                config["bots"]["assembit"] = group_cfg
+
+                # /client-config must never expose send_session_id
+                client_cfg = bridge.build_client_config(config)
+                self.assertNotIn("send_session_id", json.dumps(client_cfg))
+
+                bridge.process_webhook(
+                    config,
+                    {"bot": "assembit", "via": "voice", "text": "@Tiko halo"},
+                )
+                self.assertEqual(1, len(MockNtfyHandler.received))
+                self.assertEqual("**Tiko:** Langsung Home!", MockNtfyHandler.received[0]["body"])
+
+                with open(calls_log, encoding="utf-8") as handle:
+                    logged = [json.loads(line) for line in handle if line.strip()]
+                # Never attempted agent send to bot-group-member-*
+                self.assertFalse(
+                    any(
+                        c[:2] == ["agent", "send"] and c[2].startswith("bot-group-member-")
+                        for c in logged
+                    )
+                )
+        finally:
+            ntfy_server.shutdown()
+            ntfy_server.server_close()
+
+    def test_poller_ignores_no_reply_sentinel(self):
+        current = {"tiko": ("m1", "Initial"), "pixa": ("p1", "Initial")}
+        published = []
+
+        def reader(config, bot_id, bot_cfg, member):
+            return current[member["id"]]
+
+        def publisher(title, message, actions=None, tags=None, priority=None):
+            published.append(message)
+
+        config = make_config(19999)
+        config["bots"]["assembit"] = make_group_bot_cfg(poll_interval_seconds=5)
+        poller = bridge.GroupMemberPoller(config, reader=reader, publisher=publisher)
+        self.assertEqual([], poller.poll_once(force=True))
+
+        # Pixa emits Orca group silence sentinel NO_REPLY -> must not spam watch
+        current["pixa"] = ("p2", "NO_REPLY")
+        self.assertEqual([], poller.poll_once(force=True))
+        self.assertEqual([], published)
+
+        # Next real reply from Pixa -> published normally
+        current["pixa"] = ("p3", "Render selesai!")
+        events = poller.poll_once(force=True)
+        self.assertEqual(1, len(events))
+        self.assertEqual(["**Pixa:** Render selesai!"], published)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -572,9 +572,42 @@ def run_command_bot(bot_cfg, payload):
 def _run_orca(argv, timeout):
     proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        detail = (proc.stderr or proc.stdout or "").strip()[:500]
         raise RuntimeError("orca exited %d: %s" % (proc.returncode, detail))
     return proc.stdout
+
+
+def _is_bot_group_send_error(error_text, session_id=""):
+    """Return True when `orca agent send` refused because the session belongs
+    to an Orca bot group (CLI `agent_unavailable` / bot-group policy)."""
+    lowered = str(error_text or "").lower()
+    if "belongs to a bot group" in lowered or "bot group conversation" in lowered:
+        return True
+    if "agent_unavailable" in lowered and (
+        "bot-group-member-" in lowered
+        or str(session_id or "").strip().lower().startswith("bot-group-member-")
+    ):
+        return True
+    return False
+
+
+def _resolve_home_chat_session_id(orca_bin, bot_name, env_args):
+    """Look up a bot's open Home Chat session ID via `orca bot chats`."""
+    chats_argv = [orca_bin, "bot", "chats", "--bot", bot_name, "--json"] + env_args
+    chats_output = _run_orca(chats_argv, timeout=30)
+    return extract_home_chat_id(chats_output)
+
+
+def _format_group_fallback_prompt(text, group_name):
+    """Prefix lightweight group context when routing a group turn to Home Chat."""
+    clean_text = str(text or "").strip()
+    clean_group = str(group_name or "").strip()
+    if not clean_group:
+        return clean_text
+    prefix = "[Grup %s via Orca Wear]" % clean_group
+    if clean_text.lower().startswith(prefix.lower()):
+        return clean_text
+    return "%s %s" % (prefix, clean_text)
 
 
 def extract_request_id(send_output):
@@ -694,33 +727,77 @@ def extract_home_chat_id(chats_output):
 
 
 def run_orca_agent_bot(bot_cfg, payload):
-    """Drive an Orca agent session: (optional home lookup) -> send -> wait -> read."""
+    """Drive an Orca agent session: (optional home lookup) -> send -> wait -> read.
+
+    Supports an optional `send_session_id` override (useful when a group member's
+    `session_id` is a read-only `bot-group-member-*` session for polling) and
+    automatically falls back to the bot's open Home Chat if Orca CLI refuses
+    `agent send` with `agent_unavailable` ("belongs to a bot group").
+    """
     orca_bin = str(bot_cfg.get("orca_bin") or "orca")
-    session_id = str(bot_cfg.get("session_id") or payload.get("bot") or "").strip()
+    explicit_send_sid = str(
+        bot_cfg.get("send_session_id") or bot_cfg.get("sendSessionId") or ""
+    ).strip()
+    configured_sid = str(bot_cfg.get("session_id") or payload.get("bot") or "").strip()
+    session_id = explicit_send_sid or configured_sid
     if not session_id:
         raise RuntimeError("orca_agent mode requires session_id")
     environment = bot_cfg.get("environment")
     wait_timeout = int(bot_cfg.get("wait_timeout_sec") or 120)
     text = str(payload.get("text") or "")
+    group_name = str(payload.get("group_name") or "").strip()
 
     # The Orca CLI expects --environment on bot chats, send, wait and read alike.
     env_args = ["--environment", str(environment)] if environment else []
 
+    resolved_via_home = False
+    send_text = text
     if session_id.lower() == "home":
         bot_name = str(
             bot_cfg.get("bot_name")
             or bot_cfg.get("display_name")
+            or payload.get("group_member_name")
             or payload.get("bot")
             or ""
         ).strip()
         if not bot_name:
             raise RuntimeError("session_id='home' requires bot_name or display_name")
-        chats_argv = [orca_bin, "bot", "chats", "--bot", bot_name, "--json"] + env_args
-        chats_output = _run_orca(chats_argv, timeout=30)
-        session_id = extract_home_chat_id(chats_output)
+        session_id = _resolve_home_chat_session_id(orca_bin, bot_name, env_args)
+        resolved_via_home = True
+        if explicit_send_sid and configured_sid and configured_sid.lower() != "home":
+            send_text = _format_group_fallback_prompt(text, group_name)
+            payload["_used_alternate_session"] = True
 
-    send_argv = [orca_bin, "agent", "send", session_id, text, "--json"] + env_args
-    send_output = _run_orca(send_argv, timeout=30)
+    if explicit_send_sid and explicit_send_sid != configured_sid:
+        payload["_used_alternate_session"] = True
+
+    send_argv = [orca_bin, "agent", "send", session_id, send_text, "--json"] + env_args
+    try:
+        send_output = _run_orca(send_argv, timeout=30)
+    except RuntimeError as exc:
+        if resolved_via_home or not _is_bot_group_send_error(str(exc), session_id):
+            raise
+        bot_name = str(
+            bot_cfg.get("bot_name")
+            or bot_cfg.get("display_name")
+            or payload.get("group_member_name")
+            or payload.get("bot")
+            or ""
+        ).strip()
+        if not bot_name:
+            raise
+        sys.stderr.write(
+            "bridge: session %s belongs to a bot group; falling back to %s Home chat\n"
+            % (session_id, bot_name)
+        )
+        session_id = _resolve_home_chat_session_id(orca_bin, bot_name, env_args)
+        fallback_text = _format_group_fallback_prompt(text, group_name)
+        payload["_used_alternate_session"] = True
+        send_argv = [
+            orca_bin, "agent", "send", session_id, fallback_text, "--json"
+        ] + env_args
+        send_output = _run_orca(send_argv, timeout=30)
+
     request_id = extract_request_id(send_output)
 
     wait_argv = [
@@ -799,6 +876,9 @@ def get_group_members(bot_cfg):
             "id": member_id,
             "name": name,
             "session_id": str(item.get("session_id") or item.get("sessionId") or "").strip(),
+            "send_session_id": str(
+                item.get("send_session_id") or item.get("sendSessionId") or ""
+            ).strip(),
             "bot_name": str(item.get("bot_name") or item.get("botName") or "").strip(),
             "accent_color": accent_color,
         }
@@ -881,7 +961,13 @@ def validate_group_config(bot_cfg):
         if lower_id in seen:
             raise ValueError("duplicate group member id: %s" % member_id)
         seen.add(lower_id)
-        session_id = str(item.get("session_id") or item.get("sessionId") or "").strip()
+        session_id = str(
+            item.get("session_id")
+            or item.get("sessionId")
+            or item.get("send_session_id")
+            or item.get("sendSessionId")
+            or ""
+        ).strip()
         has_runner = bool(session_id or item.get("argv") or item.get("command"))
         if not has_runner:
             raise ValueError(
@@ -1010,7 +1096,7 @@ def _build_member_runner_config(config, bot_cfg, member):
             runner_cfg[inherited_key] = val
     for member_key in (
         "orca_bin", "environment", "wait_timeout_sec", "timeout_sec",
-        "shell", "argv", "command", "session_id", "bot_name",
+        "shell", "argv", "command", "session_id", "send_session_id", "bot_name",
     ):
         if member.get(member_key):
             runner_cfg[member_key] = member[member_key]
@@ -1033,7 +1119,11 @@ def run_group_member(config, bot_id, bot_cfg, member, payload):
     member_payload = dict(payload)
     member_payload["group_member_id"] = member["id"]
     member_payload["group_member_name"] = member["name"]
-    return run_bot(config, bot_id, runner_cfg, member_payload)
+    member_payload["group_name"] = str(bot_cfg.get("display_name") or bot_id)
+    reply = run_bot(config, bot_id, runner_cfg, member_payload)
+    if member_payload.get("_used_alternate_session"):
+        payload["_used_alternate_session_%s" % member["id"].lower()] = True
+    return reply
 
 
 def _message_fingerprint(text):
@@ -1243,6 +1333,8 @@ class GroupMemberPoller:
 
                     state["last_seen_id"] = msg_id
                     state["last_seen_hash"] = content_hash
+                    if content.strip().upper() == "NO_REPLY":
+                        continue
                     should_publish = True
                     reply_text = content
 
@@ -1513,8 +1605,12 @@ def process_group_webhook(config, bot_id, bot_cfg, payload, group_poller=None):
         if group_poller is not None:
             group_poller.begin_turn(bot_id, member["id"])
         try:
-            raw_reply = run_group_member(config, bot_id, bot_cfg, member, payload)
-            if group_poller is not None:
+            member_run_payload = dict(payload)
+            raw_reply = run_group_member(config, bot_id, bot_cfg, member, member_run_payload)
+            used_alternate = bool(
+                member_run_payload.get("_used_alternate_session_%s" % member["id"].lower())
+            )
+            if group_poller is not None and not used_alternate:
                 group_poller.record_direct_reply(bot_id, member["id"], raw_reply)
             cleaned_reply, actions = extract_watch_actions(raw_reply)
             extra_tags = ["needs-attention"] if actions else None

@@ -90,10 +90,22 @@ class ChatScreenLogicTest {
     }
 
     @Test
-    fun resolveLayer_pendingVoiceConfirm_winsOverStatusAutomations() {
+    fun resolveLayer_groupTargetPickerSheet_isGroupTargetPicker() {
+        assertEquals(
+            SwipeLayer.GROUP_TARGET_PICKER,
+            resolveSwipeLayer(null, ActiveSheet.GROUP_TARGET_PICKER)
+        )
+    }
+
+    @Test
+    fun resolveLayer_pendingVoiceConfirm_winsOverStatusAutomationsAndGroupPicker() {
         assertEquals(
             SwipeLayer.VOICE_CONFIRM,
             resolveSwipeLayer("halo", ActiveSheet.STATUS_AUTOMATIONS)
+        )
+        assertEquals(
+            SwipeLayer.VOICE_CONFIRM,
+            resolveSwipeLayer("halo", ActiveSheet.GROUP_TARGET_PICKER)
         )
     }
 
@@ -257,5 +269,69 @@ class ChatScreenLogicTest {
         assertEquals("@tiko cek backend", applyMentionPrefix("@Pixa", "@tiko cek backend"))
         assertEquals("Status?", applyMentionPrefix(null, "  Status?  "))
         assertEquals("", applyMentionPrefix("@Pixa", "   "))
+    }
+
+    @Test
+    fun micGroupTargetHelpers_resolveCycleExtractAndReplaceCleanly() {
+        val assembit = BotConfig(
+            id = "assembit",
+            name = "Assembit",
+            host = "Local PC",
+            isGroup = true,
+            members = listOf(
+                GroupMember("tiko", "Tiko", "#38BDF8"),
+                GroupMember("pixa", "Pixa", "#F472B6")
+            ),
+            defaultMember = "tiko"
+        )
+        val pixaDefaultGroup = assembit.copy(defaultMember = "pixa")
+        val noDefaultGroup = assembit.copy(defaultMember = null)
+        val dmBot = BotConfig(id = "cola", name = "Cola", host = "Local PC")
+
+        // Default target resolution
+        assertEquals("@Tiko", resolveDefaultGroupTarget(assembit))
+        assertEquals("@Pixa", resolveDefaultGroupTarget(pixaDefaultGroup))
+        assertEquals("@Tiko", resolveDefaultGroupTarget(noDefaultGroup))
+        assertEquals(null, resolveDefaultGroupTarget(dmBot))
+
+        // Selected target validation & canonicalization
+        assertEquals("@Tiko", resolveSelectedGroupTarget(assembit, null))
+        assertEquals("@Pixa", resolveSelectedGroupTarget(assembit, "@pixa"))
+        assertEquals("@Pixa", resolveSelectedGroupTarget(assembit, "pixa"))
+        assertEquals("@all", resolveSelectedGroupTarget(assembit, "@ALL"))
+        assertEquals("@Tiko", resolveSelectedGroupTarget(assembit, "@unknown"))
+        assertEquals(null, resolveSelectedGroupTarget(dmBot, "@Tiko"))
+
+        // Cycling targets (@Tiko -> @Pixa -> @all -> @Tiko)
+        assertEquals("@Pixa", cycleGroupTarget(assembit, "@Tiko"))
+        assertEquals("@all", cycleGroupTarget(assembit, "@Pixa"))
+        assertEquals("@Tiko", cycleGroupTarget(assembit, "@all"))
+        assertEquals(null, cycleGroupTarget(dmBot, null))
+
+        // Compact chip label
+        assertEquals("@Tiko", formatGroupTargetChipLabel("@Tiko"))
+        assertEquals("@All", formatGroupTargetChipLabel("@all"))
+
+        // Leading mention extraction (honoring explicit spoken @mention)
+        assertEquals("@Pixa", extractLeadingGroupMention("@pixa cek render", assembit))
+        assertEquals("@Tiko", extractLeadingGroupMention("@Tiko, status?", assembit))
+        assertEquals("@all", extractLeadingGroupMention("@ALL laporan cepat", assembit))
+        assertEquals(null, extractLeadingGroupMention("cek status", assembit))
+        assertEquals(null, extractLeadingGroupMention("@other halo", assembit))
+        assertEquals(null, extractLeadingGroupMention("@pixa cek", dmBot))
+
+        // Replacing or applying group mention (for VoiceConfirmOverlay 1-tap switching)
+        assertEquals("@Pixa cek render", replaceOrApplyGroupMention("@Pixa", "@Tiko cek render", assembit))
+        assertEquals("@all cek render", replaceOrApplyGroupMention("@all", "@pixa cek render", assembit))
+        assertEquals("@Tiko cek render", replaceOrApplyGroupMention("@Tiko", "@all cek render", assembit))
+        assertEquals("@Pixa cek render", replaceOrApplyGroupMention("@Pixa", "cek render", assembit))
+        assertEquals("@other halo", replaceOrApplyGroupMention("@Pixa", "@other halo", assembit))
+        assertEquals("", replaceOrApplyGroupMention("@Pixa", "   ", assembit))
+
+        // End-to-end voice transcript composition with selected target
+        val selected = resolveSelectedGroupTarget(assembit, "@Pixa")
+        assertEquals("@Pixa status video", applyMentionPrefix(selected, "status video"))
+        assertEquals("@tiko cek naskah", applyMentionPrefix(selected, "@tiko cek naskah"))
+        assertEquals("@all meeting sekarang", applyMentionPrefix(selected, "@all meeting sekarang"))
     }
 }

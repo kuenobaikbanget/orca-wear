@@ -27,6 +27,7 @@ enum class ActiveSheet {
     NONE,
     BOT_SWITCHER,
     KEYBOARD_INPUT,
+    GROUP_TARGET_PICKER,
     STATUS_AUTOMATIONS
 }
 
@@ -46,6 +47,7 @@ data class ChatUiState(
     val backgroundNotifyMode: BackgroundNotifyMode = BackgroundNotifyMode.SMART_WINDOW,
     val voiceLanguage: VoiceLanguage = VoiceLanguage.AUTO,
     val pendingVoiceConfirmText: String? = null,
+    val selectedGroupTarget: String? = null,
     val activeSheet: ActiveSheet = ActiveSheet.NONE,
     val ntfyState: NtfyConnectionState = NtfyConnectionState.DISABLED,
     val avatarVersion: Int = 0,
@@ -78,12 +80,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val activeSheet: ActiveSheet = ActiveSheet.NONE,
         val pendingVoiceConfirmText: String? = null,
         val pendingVoiceConfirmBotId: String? = null,
+        val selectedGroupTargetByBot: Map<String, String> = emptyMap(),
         val avatarVersion: Int = 0
     )
 
     private val _localState = MutableStateFlow(LocalUiState())
 
     val uiState: StateFlow<ChatUiState> = combine(repository.state, _localState) { repo, local ->
+        val activeBot = repo.config.bots.firstOrNull { it.id == repo.activeBotId }
+            ?: repo.config.bots.firstOrNull()
+            ?: ConfigLoader.defaultFallbackConfig.bots.first()
+        val resolvedGroupTarget = resolveSelectedGroupTarget(
+            bot = activeBot,
+            preferredToken = local.selectedGroupTargetByBot[activeBot.id]
+        )
         ChatUiState(
             config = repo.config,
             configSource = repo.configSource,
@@ -99,6 +109,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             backgroundNotifyMode = repo.settings.backgroundNotifyMode,
             voiceLanguage = repo.settings.voiceLanguage,
             pendingVoiceConfirmText = local.pendingVoiceConfirmText,
+            selectedGroupTarget = resolvedGroupTarget,
             activeSheet = local.activeSheet,
             ntfyState = repo.ntfyState,
             avatarVersion = local.avatarVersion,
@@ -151,6 +162,44 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissSheet() {
         _localState.update { it.copy(activeSheet = ActiveSheet.NONE) }
+    }
+
+    /** Updates the active group's selected target (`@Tiko`, `@Pixa`, `@all`). */
+    fun selectGroupTarget(targetToken: String, closeSheet: Boolean = true) {
+        val activeBot = uiState.value.activeBot
+        val resolved = resolveSelectedGroupTarget(activeBot, targetToken) ?: return
+        _localState.update { state ->
+            state.copy(
+                selectedGroupTargetByBot = state.selectedGroupTargetByBot + (activeBot.id to resolved),
+                activeSheet = if (closeSheet && state.activeSheet == ActiveSheet.GROUP_TARGET_PICKER) {
+                    ActiveSheet.NONE
+                } else {
+                    state.activeSheet
+                }
+            )
+        }
+    }
+
+    /** Cycles the target on the Voice Confirm overlay (`@Tiko` -> `@Pixa` -> `@all`). */
+    fun cyclePendingVoiceGroupTarget() {
+        val currentUi = uiState.value
+        val local = _localState.value
+        val pendingText = local.pendingVoiceConfirmText ?: return
+        val targetBotId = local.pendingVoiceConfirmBotId ?: currentUi.activeBotId
+        val targetBot = currentUi.config.bots.firstOrNull { it.id == targetBotId }
+            ?: currentUi.activeBot
+        if (!targetBot.isGroup || targetBot.members.isEmpty()) return
+
+        val currentTarget = extractLeadingGroupMention(pendingText, targetBot)
+            ?: resolveSelectedGroupTarget(targetBot, local.selectedGroupTargetByBot[targetBot.id])
+        val nextTarget = cycleGroupTarget(targetBot, currentTarget) ?: return
+        val updatedText = replaceOrApplyGroupMention(nextTarget, pendingText, targetBot)
+        _localState.update { state ->
+            state.copy(
+                pendingVoiceConfirmText = updatedText,
+                selectedGroupTargetByBot = state.selectedGroupTargetByBot + (targetBot.id to nextTarget)
+            )
+        }
     }
 
     fun toggleVoiceAutoSend() {
