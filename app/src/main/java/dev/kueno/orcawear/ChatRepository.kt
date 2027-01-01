@@ -229,7 +229,9 @@ class ChatRepository(private val application: Application) {
                 is BridgeStatusResult.Failure -> conciseErrorReason(result.reason)
                 is BridgeStatusResult.Success -> ""
             }
-            _state.update { it.copy(bridgeStatus = applyStatusResult(result, errorMessage)) }
+            _state.update {
+                it.copy(bridgeStatus = applyStatusResult(it.bridgeStatus, result, errorMessage))
+            }
             if (result !is BridgeStatusResult.Success) {
                 haptics.play(HapticCue.ERROR)
             }
@@ -975,23 +977,25 @@ class ChatRepository(private val application: Application) {
         }
 
         /**
-         * Pure helper (unit-tested): maps a [BridgeStatusResult] to the next
-         * [BridgeStatusUiState]. [errorMessage] is the pre-computed concise reason
-         * for DemoMode/Failure (unused on Success).
+         * Pure helper (unit-tested): maps a [BridgeStatusResult] onto the current
+         * [BridgeStatusUiState], preserving in-flight [runningAutomationIds] and
+         * keeping any previously loaded [snapshot] visible on transient refresh errors.
          */
         internal fun applyStatusResult(
+            current: BridgeStatusUiState = BridgeStatusUiState(),
             result: BridgeStatusResult,
             errorMessage: String
         ): BridgeStatusUiState = when (result) {
-            is BridgeStatusResult.Success -> BridgeStatusUiState(
+            is BridgeStatusResult.Success -> current.copy(
                 syncState = SyncState.SUCCESS,
-                snapshot = result.snapshot
+                snapshot = result.snapshot,
+                errorMessage = null
             )
-            is BridgeStatusResult.DemoMode -> BridgeStatusUiState(
+            is BridgeStatusResult.DemoMode -> current.copy(
                 syncState = SyncState.ERROR,
                 errorMessage = errorMessage
             )
-            is BridgeStatusResult.Failure -> BridgeStatusUiState(
+            is BridgeStatusResult.Failure -> current.copy(
                 syncState = SyncState.ERROR,
                 errorMessage = errorMessage
             )

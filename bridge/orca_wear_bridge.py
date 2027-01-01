@@ -976,12 +976,27 @@ def _updated_at_key(item):
 
 def _normalize_agent(item):
     summary = str(
-        _first_key(item, ("summary", "lastMessage", "last_message", "detail"), "")
+        _first_key(
+            item,
+            (
+                "summary",
+                "lastAssistantMessage",
+                "lastMessage",
+                "last_message",
+                "detail",
+                "title",
+            ),
+            "",
+        )
     ).strip()
     if len(summary) > SUMMARY_MAX_CHARS:
         summary = summary[: SUMMARY_MAX_CHARS - 1].rstrip() + "…"
-    agent_id = str(_first_key(item, ("id", "sessionId", "session_id"), ""))
-    name = str(_first_key(item, ("name", "label", "title", "displayName"), ""))
+    agent_id = str(
+        _first_key(item, ("orcaSessionId", "id", "sessionId", "session_id"), "")
+    )
+    name = str(
+        _first_key(item, ("name", "agent", "displayName", "label", "title"), "")
+    )
     return {
         "id": agent_id or name,
         "name": name or agent_id,
@@ -1095,15 +1110,26 @@ def collect_orca_status(config):
 # OTA watch config sync: GET /client-config
 # ---------------------------------------------------------------------------
 
-def _normalize_client_bot(source, config, default_id=None, bot_cfg=None):
+def _normalize_client_bot(source, config, default_id=None, include_token=False):
     """Map a bot definition onto the watch's BotConfig JSON shape.
 
     The payload is built key by key, so server-only fields (argv, command,
-    orca_bin, mode, ...) are never copied to the watch.
+    orca_bin, mode, ...) are never copied to the watch. When auto-deriving
+    from `config["bots"]` (`include_token=False`), `webhookToken` is left ""
+    so a caller holding one bot's token cannot harvest sibling bots' tokens
+    or the global `webhook_token` (the watch preserves existing tokens on merge).
     """
     quick = source.get("quick_replies")
     if quick is None:
         quick = source.get("quickReplies")
+    webhook_token = ""
+    if include_token:
+        webhook_token = str(
+            source.get("webhookToken")
+            or source.get("webhook_token")
+            or source.get("token")
+            or ""
+        )
     bot = {
         "id": str(source.get("id") or default_id or ""),
         "name": str(source.get("name") or source.get("display_name") or default_id or ""),
@@ -1117,12 +1143,7 @@ def _normalize_client_bot(source, config, default_id=None, bot_cfg=None):
             or source.get("public_webhook_url")
             or ""
         ),
-        "webhookToken": str(
-            source.get("webhookToken")
-            or source.get("webhook_token")
-            or source.get("token")
-            or expected_webhook_token(config, bot_cfg)
-        ),
+        "webhookToken": webhook_token,
     }
     if isinstance(quick, list):
         bot["quickReplies"] = [str(entry) for entry in quick]
@@ -1148,7 +1169,7 @@ def build_client_config(config):
     if isinstance(explicit_bots, list):
         for item in explicit_bots:
             if isinstance(item, dict):
-                bots_out.append(_normalize_client_bot(item, config))
+                bots_out.append(_normalize_client_bot(item, config, include_token=True))
     else:
         bots = config.get("bots") or {}
         if isinstance(bots, dict):
@@ -1156,7 +1177,7 @@ def build_client_config(config):
                 if isinstance(bot_cfg, dict):
                     bots_out.append(
                         _normalize_client_bot(
-                            bot_cfg, config, default_id=bot_id, bot_cfg=bot_cfg
+                            bot_cfg, config, default_id=bot_id, include_token=False
                         )
                     )
     return {
@@ -1249,8 +1270,10 @@ def run_gate_resolve_worker(config, gate_id, decision, bot_cfg, slots):
         try:
             _run_orca(
                 [
-                    orca_bin, "orchestration", "gate-resolve", gate_id,
-                    "--decision", decision, "--json",
+                    orca_bin, "orchestration", "gate-resolve",
+                    "--id", gate_id,
+                    "--resolution", decision,
+                    "--json",
                 ]
                 + env_args,
                 timeout=30,

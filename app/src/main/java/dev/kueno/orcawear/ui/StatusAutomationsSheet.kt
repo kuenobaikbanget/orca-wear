@@ -32,7 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.ScalingLazyListAnchorType
-import androidx.wear.compose.foundation.lazy.items
+import androidx.wear.compose.foundation.lazy.itemsIndexed
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
 import androidx.wear.compose.foundation.rotary.rotaryScrollable
@@ -229,7 +229,10 @@ fun StatusAutomationsSheet(
                         modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
                     )
                 }
-                items(items = gates, key = { it.id }) { gate ->
+                itemsIndexed(
+                    items = gates,
+                    key = { index, gate -> "gate_${index}_${gate.id}" }
+                ) { _, gate ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -278,7 +281,10 @@ fun StatusAutomationsSheet(
                     )
                 }
             } else {
-                items(items = agents, key = { it.id }) { agent ->
+                itemsIndexed(
+                    items = agents,
+                    key = { index, agent -> "agent_${index}_${agent.id}" }
+                ) { _, agent ->
                     AgentStatusCard(agent = agent)
                 }
             }
@@ -303,7 +309,10 @@ fun StatusAutomationsSheet(
                     )
                 }
             } else {
-                items(items = automations, key = { it.id }) { automation ->
+                itemsIndexed(
+                    items = automations,
+                    key = { index, automation -> "auto_${index}_${automation.id}" }
+                ) { _, automation ->
                     AutomationCard(
                         item = automation,
                         statusState = statusState,

@@ -176,7 +176,10 @@ class ChatRepositoryTest {
             agents = listOf(RemoteAgentStatus(id = "a1", name = "Cola", state = "running"))
         )
 
-        val state = ChatRepository.applyStatusResult(BridgeStatusResult.Success(snapshot), "")
+        val state = ChatRepository.applyStatusResult(
+            result = BridgeStatusResult.Success(snapshot),
+            errorMessage = ""
+        )
 
         assertEquals(SyncState.SUCCESS, state.syncState)
         assertEquals(snapshot, state.snapshot)
@@ -184,13 +187,40 @@ class ChatRepositoryTest {
     }
 
     @Test
+    fun `applyStatusResult preserves snapshot and running automations on transient error`() {
+        val snapshot = BridgeStatusSnapshot(host = "pc-local")
+        val existing = BridgeStatusUiState(
+            syncState = SyncState.SUCCESS,
+            snapshot = snapshot,
+            runningAutomationIds = setOf("auto-1")
+        )
+
+        val state = ChatRepository.applyStatusResult(
+            current = existing,
+            result = BridgeStatusResult.Failure("timeout"),
+            errorMessage = "timeout"
+        )
+
+        assertEquals(SyncState.ERROR, state.syncState)
+        assertEquals("timeout", state.errorMessage)
+        assertEquals(snapshot, state.snapshot)
+        assertEquals(setOf("auto-1"), state.runningAutomationIds)
+    }
+
+    @Test
     fun `applyStatusResult maps demo mode and failure to ERROR with concise message`() {
-        val demo = ChatRepository.applyStatusResult(BridgeStatusResult.DemoMode, "mode demo")
+        val demo = ChatRepository.applyStatusResult(
+            result = BridgeStatusResult.DemoMode,
+            errorMessage = "mode demo"
+        )
         assertEquals(SyncState.ERROR, demo.syncState)
         assertEquals("mode demo", demo.errorMessage)
         assertNull(demo.snapshot)
 
-        val failure = ChatRepository.applyStatusResult(BridgeStatusResult.Failure("HTTP 500"), "500")
+        val failure = ChatRepository.applyStatusResult(
+            result = BridgeStatusResult.Failure("HTTP 500"),
+            errorMessage = "500"
+        )
         assertEquals(SyncState.ERROR, failure.syncState)
         assertEquals("500", failure.errorMessage)
         assertNull(failure.snapshot)

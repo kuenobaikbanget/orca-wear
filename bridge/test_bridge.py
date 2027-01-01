@@ -2256,19 +2256,21 @@ class ClientConfigBuildTest(unittest.TestCase):
         self.assertEqual("Local", cola["host"])
         self.assertEqual("#AABBCC", cola["accentHex"])
         self.assertEqual("https://bridge.example.com/webhook", cola["webhookUrl"])
-        self.assertEqual("cola-secret", cola["webhookToken"])
+        self.assertEqual("", cola["webhookToken"])  # never leaks sibling/server tokens
         self.assertEqual(["Hi", "Status?"], cola["quickReplies"])
         betmen = bots["betmen"]
         self.assertEqual("PC-Rumah", betmen["host"])  # host_label fallback
-        self.assertEqual("global-secret", betmen["webhookToken"])  # global fallback
+        self.assertEqual("", betmen["webhookToken"])  # watch keeps its own token on merge
         self.assertEqual("", betmen["webhookUrl"])
         self.assertEqual("", betmen["accentHex"])
         self.assertNotIn("quickReplies", betmen)
-        # server-only fields never leave the host
+        # server-only fields and server tokens never leave the host when auto-derived
         allowed = {"id", "name", "host", "accentHex", "webhookUrl", "webhookToken", "quickReplies"}
         for bot in payload["bots"]:
             self.assertLessEqual(set(bot), allowed)
         dumped = json.dumps(payload)
+        self.assertNotIn("cola-secret", dumped)
+        self.assertNotIn("global-secret", dumped)
         self.assertNotIn("/bin/echo", dumped)
         self.assertNotIn("/usr/bin/orca", dumped)
 
@@ -2312,6 +2314,21 @@ class ClientConfigBuildTest(unittest.TestCase):
         config["client_config"] = {"ntfy_token": "NESTED-RO"}
         payload = bridge.build_client_config(config)
         self.assertEqual("NESTED-RO", payload["ntfyToken"])
+
+    def test_normalize_agent_supports_live_orca_cli_keys(self):
+        agent = bridge._normalize_agent({
+            "orcaSessionId": "6f7c1aec-e45e-4998-a1ca-9817bbdfea6c",
+            "agent": "antigravity",
+            "repo": "orca-wear",
+            "workspace": "main",
+            "state": "working",
+            "title": "Phase 2 sync",
+            "lastAssistantMessage": "Running tests now",
+        })
+        self.assertEqual("6f7c1aec-e45e-4998-a1ca-9817bbdfea6c", agent["id"])
+        self.assertEqual("antigravity", agent["name"])
+        self.assertEqual("orca-wear", agent["repo"])
+        self.assertEqual("Running tests now", agent["summary"])
 
 
 # ---------------------------------------------------------------------------
@@ -2720,7 +2737,7 @@ class GateResolveTest(unittest.TestCase):
             self.assertEqual("Orca", message["title"])
             with open(log, "r", encoding="utf-8") as handle:
                 logged = handle.read()
-            self.assertIn("orchestration gate-resolve g1 --decision approve --json", logged)
+            self.assertIn("orchestration gate-resolve --id g1 --resolution approve --json", logged)
 
     def test_worker_error_publishes_gagal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2760,7 +2777,7 @@ class GateResolveTest(unittest.TestCase):
                 self.assertEqual("Betmen", received[-1]["title"])
                 with open(log, "r", encoding="utf-8") as handle:
                     self.assertIn(
-                        "orchestration gate-resolve g9 --decision approve --json",
+                        "orchestration gate-resolve --id g9 --resolution approve --json",
                         handle.read(),
                     )
             finally:
