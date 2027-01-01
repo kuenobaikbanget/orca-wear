@@ -15,7 +15,7 @@ Python 3.8+ standard library only — no pip installs, no virtualenv required.
 
 ## How it works
 
-- `GET /health` → `200 {"ok": true}`
+- `GET /health` → `200 {"ok": true}` (no auth)
 - `POST /webhook` with header `Authorization: Bearer <token>` and JSON body
   `{"bot": "<id>", "source": "orca-wear", "via": "voice|keyboard", "text": "...", "actionId": "..."}`
   (`actionId`/`action_id` optional — set when the watch user taps an action button,
@@ -36,6 +36,136 @@ Python 3.8+ standard library only — no pip installs, no virtualenv required.
   bytes (ntfy's inline message limit is 4096 bytes), and at most
   `max_reply_chunks` bubbles are sent — when content is left over, the last chunk
   ends with `… (lanjutan di Orca)`.
+
+Host-level endpoints (auth: `Authorization: Bearer <token>`, where `<token>` is the
+global `webhook_token` **or** any configured bot token — checked with
+`hmac.compare_digest` over all candidates without early exit, failing closed when
+no token is configured; when the request carries a `bot` field/`?bot=` that matches
+a configured bot, that bot's token rule applies instead):
+
+- `POST /notify` → proactive push hook (see below)
+- `GET /status` → live Orca agents / automations / pending gates (see below)
+- `POST /automations/run` → 1-tap Orca automation trigger (see below)
+- `GET /client-config` → safe OTA watch config sync (see below)
+
+All four return `401 {"ok": false}` on missing/wrong tokens.
+
+## Host endpoints
+
+### `POST /notify` — proactive push
+
+Lets Orca lifecycle hooks, CI scripts or external automations push a message (and
+optionally watch action buttons) to ntfy through the bridge:
+
+```bash
+curl -X POST http://127.0.0.1:8788/notify \
+  -H "Authorization: Bearer $WEBHOOK_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text": "Backup selesai ✅", "title": "CI", "tags": ["backup"],
+       "priority": 3,
+       "actions": [{"id": "logs", "label": "Lihat log", "payload": "show logs", "style": "primary"}]}'
+```
+
+Body fields (JSON object, bounded by `MAX_BODY_BYTES`):
+
+| Field | Required | Meaning |
+|---|---|---|
+| `text` | yes | message body; `400` when missing/blank. Inline `[action:...]` / ` ```orca-actions ` markers also work |
+| `bot` | no | bot id — defaults `title` to its `display_name` and applies its `max_reply_chars` / `max_reply_chunks` / `preserve_inline_markdown` / `chunk_delay_sec`; auth then uses that bot's token rule |
+| `title` | no | ntfy `Title` override; falls back to the bot display name or `"Orca"` |
+| `actions` | no | list of `{id, label, payload, style}` action dicts, merged with extracted markers, capped at 3 |
+| `tags` | no | list of ntfy tags; `needs-attention` is added automatically when actions are present |
+| `priority` | no | ntfy priority 1..5 (out-of-range values are ignored) |
+
+Responses: `200 {"ok": true, "chunks": <n>}` on success, `400` for a missing/blank
+`text`, `401` unauthorized, `502 {"ok": false, "error": ...}` when the ntfy publish
+fails. The text is chunked with `split_for_watch()`; `actions`/`tags`/`priority` are
+attached to the **last** chunk only.
+
+### `GET /status` — live Orca snapshot
+
+Runs read-only Orca CLI snapshots (10s timeout each, graceful degradation to empty
+lists when `orca` is missing or fails) and returns:
+
+```json
+{
+  "ok": true,
+  "host": "Local PC",
+  "updatedAtMs": 1735689600000,
+  "agents": [{"id": "…", "name": "…", "repo": "…", "workspace": "…", "state": "working", "summary": "…"}],
+  "automations": [{"id": "…", "name": "…", "schedule": "0 9 * * *", "enabled": true, "lastStatus": "ok"}],
+  "pendingGates": [{"id": "…", "title": "…", "runId": "…"}]
+}
+```
+
+- `orca agent list --json` → up to 12 agents, sorted working/waiting/error first,
+  then newest `updatedAt`; `summary` trimmed to 80 chars
+- `orca automations list --json` → up to 12 automations (`result.automations` or `result.items`)
+- `orca orchestration gate-list --json` → up to 10 **pending** gates (resolved ones filtered out)
+
+`host` comes from `host_label` (then `host`, then `"Orca Host"`). `orca_bin` and
+`environment` (top-level config) control the CLI invocation.
+
+### `POST /automations/run` — 1-tap automation trigger
+
+```bash
+curl -X POST http://127.0.0.1:8788/automations/run \
+  -H "Authorization: Bearer $WEBHOOK_TOKEN" -H "Content-Type: application/json" \
+  -d '{"id": "nightly-backup", "bot": "ops"}'
+```
+
+- `id` is strictly validated: non-empty, ≤128 chars, `^[A-Za-z0-9._:@/-]+$` and
+  never starting with `-` (no flag injection) → `400` otherwise
+- `bot` optional; resolves `orca_bin`/`environment` from the bot, else top-level
+- `202 {"ok": true, "queued": true, "id": "…"}` — a daemon worker runs
+  `orca automations run <id> --json [--environment <env>]` (argv list, 120s timeout)
+  and publishes a concise `Automation <id> selesai.` / `… gagal: …` notice to ntfy
+- `429` when all `max_concurrent_workers` slots are busy (slot released leak-free)
+
+### `GET /client-config` — OTA watch config sync
+
+Returns `200 {"ok": true, "config": {...}}` with a watch-ready `AppConfig` payload:
+
+```json
+{
+  "ntfyBaseUrl": "https://ntfy.sh",
+  "ntfyTopic": "your-private-orca-topic",
+  "ntfyToken": "",
+  "bots": [{"id": "assistant", "name": "Assistant", "host": "Local PC",
+            "accentHex": "#38BDF8", "webhookUrl": "https://…", "webhookToken": "…",
+            "quickReplies": ["Status hari ini?"]}]
+}
+```
+
+**Security invariant: the bridge's write-only `ntfy_token` is never exposed.**
+`ntfyToken` is populated only from `client_config.ntfy_token` or top-level
+`client_ntfy_token`; otherwise it is `""` so the watch keeps its own read-only
+subscribe token. Bots are derived from `config.bots` (only `display_name`, `host`,
+`accent_hex`, `public_webhook_url`, the webhook token and `quick_replies` →
+`quickReplies` are mapped — server-only fields like `argv`/`command`/`orca_bin`
+never leave the host), or from an explicit `client_config.bots` list of bot objects.
+`ntfyBaseUrl`/`ntfyTopic` come from `client_config.*` first, then top-level.
+
+### Optional built-in watcher + gate resolve
+
+```json
+"watcher": {"enabled": false, "interval_sec": 30, "title": "Orca", "allow_gate_resolve": false}
+```
+
+Disabled by default — existing deployments get zero background polling. When
+enabled, a daemon thread polls `collect_orca_status()` every `interval_sec`:
+
+- the **first** poll only seeds the baseline (no notifications — zero startup spam)
+- agents transitioning `working` → `done` / `error` / `waiting` publish a concise
+  alert (`tags: needs-attention` for waiting/error)
+- newly appearing pending gates publish an alert with action buttons
+  `Setuju` (`gate:<id>:approve`, primary) and `Tolak` (`gate:<id>:reject`, danger)
+  plus `tags: needs-attention, approval`
+
+With `allow_gate_resolve` (in `watcher` or top-level) enabled, a `/webhook` post with
+`via: "action"` and `text` matching `^gate:([A-Za-z0-9._-]+):(approve|reject)$`
+runs `orca orchestration gate-resolve <id> --decision <approve|reject> --json`
+(argv list only, no shell) and publishes a confirmation to ntfy.
 
 ## Reply formatting & chunking
 
@@ -292,4 +422,9 @@ binary), watch action card extraction (`extract_watch_actions`), ntfy
 `Actions`/`Tags`/`Priority` headers (ASCII JSON array format, quotes/punctuation,
 Unicode/emoji preservation, duplicate ID deduplication, 3-action cap, backward
 compatibility), last-chunk-only action attachment in `process_webhook`, and
-`actionId` → `ORCA_ACTION_ID` forwarding.
+`actionId` → `ORCA_ACTION_ID` forwarding, the Phase 2 host endpoints (`/notify`,
+`/status`, `/automations/run`, `/client-config` — fail-closed auth, chunking and
+action merging, status normalization with graceful CLI degradation, automation id
+validation and 429 slot bounding, client-config secret hygiene), the `OrcaWatcher`
+baseline seeding and agent/gate alerts, and opt-in `gate:<id>:approve|reject`
+resolution.

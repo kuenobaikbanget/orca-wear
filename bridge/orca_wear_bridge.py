@@ -17,7 +17,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_MAX_CHARS = 1200
@@ -98,6 +100,63 @@ def token_matches(provided, expected):
     return hmac.compare_digest(
         provided.encode("utf-8"), expected.encode("utf-8")
     )
+
+
+def _as_bool(value, default=False):
+    """Lenient boolean coercion for config flags (accepts 1/true/yes/on strings)."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def is_authorized_any_token(config, auth_header):
+    """Fail-closed Bearer check against the global token OR any bot token.
+
+    Every candidate is compared with constant-time token_matches() and the
+    loop never early-exits, so the result does not reveal which token
+    matched. Fails closed when no token is configured at all.
+    """
+    provided = extract_bearer_token(auth_header)
+    if not provided:
+        return False
+    candidates = []
+    global_token = str(config.get("webhook_token") or "")
+    if global_token:
+        candidates.append(global_token)
+    bots = config.get("bots")
+    if isinstance(bots, dict):
+        for bot_cfg in bots.values():
+            if not isinstance(bot_cfg, dict):
+                continue
+            token = bot_cfg.get("token") or bot_cfg.get("webhook_token")
+            if token:
+                candidates.append(str(token))
+    if not candidates:
+        return False
+    matched = False
+    for expected in candidates:
+        if token_matches(provided, expected):
+            matched = True
+    return matched
+
+
+def authorize_host_endpoint(config, auth_header, bot_id=None):
+    """Auth for host-level endpoints (/status, /client-config, /notify, /automations/run).
+
+    When a bot id is supplied and matches a configured bot, the per-bot token
+    rule applies (expected_webhook_token); otherwise any configured token
+    (global or per-bot) is accepted via is_authorized_any_token.
+    """
+    if bot_id:
+        bot_cfg = get_bot_config(config, bot_id)
+        if bot_cfg is not None:
+            return token_matches(
+                extract_bearer_token(auth_header),
+                expected_webhook_token(config, bot_cfg),
+            )
+    return is_authorized_any_token(config, auth_header)
 
 
 # ---------------------------------------------------------------------------
@@ -777,6 +836,621 @@ def process_webhook(config, payload):
 
 
 # ---------------------------------------------------------------------------
+# Proactive push: POST /notify
+# ---------------------------------------------------------------------------
+
+def process_notify(config, payload):
+    """Publish a proactive message (lifecycle hook, CI, external automation)
+    to ntfy. Returns the number of chunks published.
+
+    Raises ValueError when `text` is missing or blank; ntfy publish failures
+    propagate to the caller.
+    """
+    bot_id = str(payload.get("bot") or "").strip()
+    bot_cfg = get_bot_config(config, bot_id) if bot_id else None
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("missing required field: text (non-empty string)")
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        title = str(bot_cfg.get("display_name") or bot_id) if bot_cfg else "Orca"
+    max_chars = int(get_setting(config, bot_cfg, "max_reply_chars", DEFAULT_MAX_CHARS))
+    max_chunks = int(get_setting(config, bot_cfg, "max_reply_chunks", DEFAULT_MAX_CHUNKS))
+    preserve = get_bool_setting(config, bot_cfg, "preserve_inline_markdown", False)
+    chunk_delay = float(
+        get_setting(config, bot_cfg, "chunk_delay_sec", DEFAULT_CHUNK_DELAY_SEC)
+    )
+
+    # Inline action markers in the text work too; explicit `actions` merge in.
+    cleaned, actions = extract_watch_actions(text)
+    explicit_actions = payload.get("actions")
+    if isinstance(explicit_actions, list):
+        seen_ids = {action["id"] for action in actions}
+        for item in explicit_actions:
+            if len(actions) >= MAX_WATCH_ACTIONS:
+                break
+            normalized = _normalize_watch_action(item, seen_ids)
+            if normalized is not None:
+                actions.append(normalized)
+    actions = actions[:MAX_WATCH_ACTIONS]
+
+    tags = []
+    raw_tags = payload.get("tags")
+    if isinstance(raw_tags, list):
+        tags = [tag for tag in (_tag_safe(t) for t in raw_tags if t is not None) if tag]
+    if actions and not any(tag.lower() == "needs-attention" for tag in tags):
+        tags.append("needs-attention")
+    priority = _normalize_priority(payload.get("priority"))
+
+    chunks = split_for_watch(
+        cleaned,
+        max_chars=max_chars,
+        max_chunks=max_chunks,
+        preserve_inline_markdown=preserve,
+    )
+    if not any(chunk.strip() for chunk in chunks):
+        chunks = ["(pesan kosong)"]
+    last_index = len(chunks) - 1
+    for index, chunk in enumerate(chunks):
+        if index and chunk_delay > 0:
+            time.sleep(chunk_delay)
+        if index == last_index:
+            # actions/tags/priority ride on the last chunk only
+            publish_to_ntfy(
+                config, title, chunk,
+                actions=actions or None, tags=tags or None, priority=priority,
+            )
+        else:
+            publish_to_ntfy(config, title, chunk)
+    return len(chunks)
+
+
+# ---------------------------------------------------------------------------
+# Orca status snapshot: GET /status
+# ---------------------------------------------------------------------------
+
+STATUS_CLI_TIMEOUT_SEC = 10
+MAX_STATUS_AGENTS = 12
+MAX_STATUS_AUTOMATIONS = 12
+MAX_STATUS_GATES = 10
+SUMMARY_MAX_CHARS = 80
+# working/waiting/error sort before every other state, in this relative order.
+_AGENT_STATE_RANK = {"working": 0, "waiting": 1, "error": 2}
+_GATE_RESOLVED_STATES = frozenset(
+    {"resolved", "approved", "rejected", "done", "closed", "completed", "cancelled"}
+)
+
+
+def _first_key(item, keys, default=""):
+    for key in keys:
+        value = item.get(key)
+        if value is not None and value != "":
+            return value
+    return default
+
+
+def _unwrap_result(data):
+    if isinstance(data, dict) and isinstance(data.get("result"), dict):
+        return data["result"]
+    return data
+
+
+def _find_list(data, keys):
+    data = _unwrap_result(data)
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in keys:
+            value = data.get(key)
+            if isinstance(value, list):
+                return value
+    return []
+
+
+def _run_orca_json(orca_bin, args, timeout=STATUS_CLI_TIMEOUT_SEC):
+    output = _run_orca([orca_bin] + list(args), timeout=timeout)
+    return json.loads(output)
+
+
+def _updated_at_key(item):
+    """Best-effort epoch-seconds sort key for an `updatedAt`-style field."""
+    raw = _first_key(item, ("updatedAt", "updated_at", "updated", "lastUpdate"), None)
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+        if value > 1e12:  # epoch milliseconds
+            value /= 1000.0
+        return value
+    text = str(raw).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _normalize_agent(item):
+    summary = str(
+        _first_key(item, ("summary", "lastMessage", "last_message", "detail"), "")
+    ).strip()
+    if len(summary) > SUMMARY_MAX_CHARS:
+        summary = summary[: SUMMARY_MAX_CHARS - 1].rstrip() + "…"
+    agent_id = str(_first_key(item, ("id", "sessionId", "session_id"), ""))
+    name = str(_first_key(item, ("name", "label", "title", "displayName"), ""))
+    return {
+        "id": agent_id or name,
+        "name": name or agent_id,
+        "repo": str(_first_key(item, ("repo", "repository", "project"), "")),
+        "workspace": str(_first_key(item, ("workspace", "worktree", "path", "dir"), "")),
+        "state": str(_first_key(item, ("state", "status"), "")).lower(),
+        "summary": summary,
+    }
+
+
+def _collect_agents(orca_bin, env_args):
+    try:
+        data = _run_orca_json(orca_bin, ["agent", "list", "--json"] + env_args)
+    except Exception:
+        return []
+    items = [
+        item
+        for item in _find_list(data, ("agents", "items", "sessions", "entries"))
+        if isinstance(item, dict)
+    ]
+    items.sort(
+        key=lambda item: (
+            _AGENT_STATE_RANK.get(
+                str(_first_key(item, ("state", "status"), "")).lower(), 3
+            ),
+            -_updated_at_key(item),
+        )
+    )
+    return [_normalize_agent(item) for item in items[:MAX_STATUS_AGENTS]]
+
+
+def _collect_automations(orca_bin, env_args):
+    try:
+        data = _run_orca_json(orca_bin, ["automations", "list", "--json"] + env_args)
+    except Exception:
+        return []
+    result = _unwrap_result(data)
+    items = []
+    if isinstance(result, list):
+        items = result
+    elif isinstance(result, dict):
+        for key in ("automations", "items"):
+            if isinstance(result.get(key), list):
+                items = result[key]
+                break
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        enabled = item.get("enabled", item.get("active"))
+        out.append({
+            "id": str(_first_key(item, ("id", "name"), "")),
+            "name": str(_first_key(item, ("name", "label", "title"), "")),
+            "schedule": str(_first_key(item, ("schedule", "cron", "trigger"), "")),
+            "enabled": _as_bool(enabled, True),
+            "lastStatus": str(
+                _first_key(item, ("lastStatus", "last_status", "lastRun", "status"), "")
+            ),
+        })
+    return out[:MAX_STATUS_AUTOMATIONS]
+
+
+def _collect_pending_gates(orca_bin, env_args):
+    try:
+        data = _run_orca_json(
+            orca_bin, ["orchestration", "gate-list", "--json"] + env_args
+        )
+    except Exception:
+        return []
+    items = [
+        item
+        for item in _find_list(data, ("gates", "items", "pendingGates", "pending"))
+        if isinstance(item, dict)
+    ]
+    out = []
+    for item in items:
+        state = str(_first_key(item, ("state", "status"), "")).lower()
+        if state in _GATE_RESOLVED_STATES:
+            continue
+        gate_id = str(_first_key(item, ("id", "gateId", "gate_id"), ""))
+        if not gate_id:
+            continue
+        out.append({
+            "id": gate_id,
+            "title": str(_first_key(item, ("title", "name", "label", "question"), "")),
+            "runId": str(_first_key(item, ("runId", "run_id", "run"), "")),
+        })
+    return out[:MAX_STATUS_GATES]
+
+
+def collect_orca_status(config):
+    """Read-only snapshot of live Orca agents, automations and pending gates.
+
+    Every CLI call gets a short timeout and degrades gracefully to an empty
+    list when the `orca` binary is missing or a call fails.
+    """
+    orca_bin = str(config.get("orca_bin") or "orca")
+    environment = config.get("environment")
+    env_args = ["--environment", str(environment)] if environment else []
+    return {
+        "ok": True,
+        "host": str(config.get("host_label") or config.get("host") or "Orca Host"),
+        "updatedAtMs": int(time.time() * 1000),
+        "agents": _collect_agents(orca_bin, env_args),
+        "automations": _collect_automations(orca_bin, env_args),
+        "pendingGates": _collect_pending_gates(orca_bin, env_args),
+    }
+
+
+# ---------------------------------------------------------------------------
+# OTA watch config sync: GET /client-config
+# ---------------------------------------------------------------------------
+
+def _normalize_client_bot(source, config, default_id=None, bot_cfg=None):
+    """Map a bot definition onto the watch's BotConfig JSON shape.
+
+    The payload is built key by key, so server-only fields (argv, command,
+    orca_bin, mode, ...) are never copied to the watch.
+    """
+    quick = source.get("quick_replies")
+    if quick is None:
+        quick = source.get("quickReplies")
+    bot = {
+        "id": str(source.get("id") or default_id or ""),
+        "name": str(source.get("name") or source.get("display_name") or default_id or ""),
+        "host": str(
+            source.get("host") or config.get("host_label") or config.get("host") or ""
+        ),
+        "accentHex": str(source.get("accentHex") or source.get("accent_hex") or ""),
+        "webhookUrl": str(
+            source.get("webhookUrl")
+            or source.get("webhook_url")
+            or source.get("public_webhook_url")
+            or ""
+        ),
+        "webhookToken": str(
+            source.get("webhookToken")
+            or source.get("webhook_token")
+            or source.get("token")
+            or expected_webhook_token(config, bot_cfg)
+        ),
+    }
+    if isinstance(quick, list):
+        bot["quickReplies"] = [str(entry) for entry in quick]
+    return bot
+
+
+def build_client_config(config):
+    """Build a watch-ready AppConfig payload for OTA sync.
+
+    SECURITY INVARIANT: the bridge's write-only `ntfy_token` is NEVER exposed.
+    `ntfyToken` is populated only from an explicitly configured
+    `client_config.ntfy_token` (or top-level `client_ntfy_token`); otherwise it
+    is "" so the watch keeps its own read-only subscribe token.
+    """
+    client_cfg = config.get("client_config")
+    if not isinstance(client_cfg, dict):
+        client_cfg = {}
+    ntfy_token = client_cfg.get("ntfy_token")
+    if ntfy_token is None:
+        ntfy_token = config.get("client_ntfy_token")
+    bots_out = []
+    explicit_bots = client_cfg.get("bots")
+    if isinstance(explicit_bots, list):
+        for item in explicit_bots:
+            if isinstance(item, dict):
+                bots_out.append(_normalize_client_bot(item, config))
+    else:
+        bots = config.get("bots") or {}
+        if isinstance(bots, dict):
+            for bot_id, bot_cfg in bots.items():
+                if isinstance(bot_cfg, dict):
+                    bots_out.append(
+                        _normalize_client_bot(
+                            bot_cfg, config, default_id=bot_id, bot_cfg=bot_cfg
+                        )
+                    )
+    return {
+        "ntfyBaseUrl": str(
+            client_cfg.get("ntfy_base_url") or config.get("ntfy_base_url") or ""
+        ),
+        "ntfyTopic": str(client_cfg.get("ntfy_topic") or config.get("ntfy_topic") or ""),
+        "ntfyToken": str(ntfy_token or ""),
+        "bots": bots_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Orca CLI invocation helpers: automations + gate resolve (argv lists only)
+# ---------------------------------------------------------------------------
+
+def _resolve_orca_invocation(config, bot_cfg):
+    """Resolve (orca_bin, env_args): per-bot config wins, then global config."""
+    orca_bin = str(get_setting(config, bot_cfg, "orca_bin", "orca"))
+    environment = get_setting(config, bot_cfg, "environment", None)
+    env_args = ["--environment", str(environment)] if environment else []
+    return orca_bin, env_args
+
+
+_AUTOMATION_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
+MAX_AUTOMATION_ID_CHARS = 128
+_AUTOMATION_RUN_TIMEOUT_SEC = 120
+_GATE_ACTION_RE = re.compile(r"^gate:([A-Za-z0-9._-]+):(approve|reject)$")
+
+
+def validate_automation_id(value):
+    """Strict automation id check: non-empty, <=128 chars, safe charset, and
+    never a leading '-' so it cannot be mistaken for a CLI flag."""
+    if not isinstance(value, str):
+        return False
+    if not value or len(value) > MAX_AUTOMATION_ID_CHARS:
+        return False
+    if value.startswith("-"):
+        return False
+    return _AUTOMATION_ID_RE.fullmatch(value) is not None
+
+
+def parse_gate_action(text):
+    """Parse a `gate:<id>:approve|reject` action payload; None when not matching."""
+    match = _GATE_ACTION_RE.fullmatch(str(text or "").strip())
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def gate_resolve_enabled(config):
+    """Opt-in 1-tap gate resolution from watch action cards (default off)."""
+    watcher_cfg = config.get("watcher")
+    if isinstance(watcher_cfg, dict) and _as_bool(watcher_cfg.get("allow_gate_resolve")):
+        return True
+    return _as_bool(config.get("allow_gate_resolve"))
+
+
+def run_automation_worker(config, automation_id, bot_cfg, slots):
+    """Worker: run one Orca automation and publish a concise notice to ntfy."""
+    try:
+        orca_bin, env_args = _resolve_orca_invocation(config, bot_cfg)
+        title = str(
+            (bot_cfg or {}).get("display_name") or config.get("host_label") or "Orca"
+        )
+        try:
+            output = _run_orca(
+                [orca_bin, "automations", "run", automation_id, "--json"] + env_args,
+                timeout=_AUTOMATION_RUN_TIMEOUT_SEC,
+            )
+            notice = "Automation %s selesai." % automation_id
+            detail = format_for_watch(output or "", max_chars=200).strip()
+            if detail:
+                notice += "\n" + detail
+        except Exception as exc:
+            notice = "Automation %s gagal: %s" % (automation_id, str(exc)[:200])
+        try:
+            publish_to_ntfy(config, title, format_for_watch(notice, max_chars=400))
+        except Exception as exc:
+            sys.stderr.write("bridge: failed to publish automation notice: %r\n" % exc)
+    finally:
+        slots.release()
+
+
+def run_gate_resolve_worker(config, gate_id, decision, bot_cfg, slots):
+    """Worker: resolve a pending decision gate and confirm on ntfy."""
+    try:
+        orca_bin, env_args = _resolve_orca_invocation(config, bot_cfg)
+        title = str((bot_cfg or {}).get("display_name") or "Orca")
+        try:
+            _run_orca(
+                [
+                    orca_bin, "orchestration", "gate-resolve", gate_id,
+                    "--decision", decision, "--json",
+                ]
+                + env_args,
+                timeout=30,
+            )
+            verb = "disetujui" if decision == "approve" else "ditolak"
+            notice = "Gate %s %s." % (gate_id, verb)
+        except Exception as exc:
+            notice = "Gate %s gagal: %s" % (gate_id, str(exc)[:200])
+        try:
+            publish_to_ntfy(config, title, format_for_watch(notice, max_chars=300))
+        except Exception as exc:
+            sys.stderr.write("bridge: failed to publish gate notice: %r\n" % exc)
+    finally:
+        slots.release()
+
+
+# ---------------------------------------------------------------------------
+# Optional Orca watcher (proactive agent/gate alerts) — disabled by default
+# ---------------------------------------------------------------------------
+
+DEFAULT_WATCHER_INTERVAL_SEC = 30
+
+
+def _watcher_enabled(config):
+    watcher_cfg = config.get("watcher")
+    if not isinstance(watcher_cfg, dict):
+        return False
+    return _as_bool(watcher_cfg.get("enabled"), False)
+
+
+class OrcaWatcher:
+    """Polls collect_orca_status() and pushes concise alerts to ntfy.
+
+    The first poll_once() only seeds the baseline (known agent states and
+    pending gate ids) and never publishes, so starting the watcher causes zero
+    notification spam. Later polls alert on:
+      - agents transitioning from `working` to `done` / `error` / `waiting`
+        (`needs-attention` tag for waiting/error), and
+      - newly appearing pending decision gates, with Setuju/Tolak action
+        buttons the watch can tap back through /webhook.
+    """
+
+    def __init__(self, config, status_collector=None, publisher=None):
+        self.config = config
+        self.status_collector = status_collector or collect_orca_status
+        watcher_cfg = config.get("watcher")
+        if not isinstance(watcher_cfg, dict):
+            watcher_cfg = {}
+        self.title = str(watcher_cfg.get("title") or "Orca")
+        self.interval_sec = self._interval(watcher_cfg)
+        if publisher is not None:
+            self.publisher = publisher
+        else:
+            def publish(title, message, actions=None, tags=None, priority=None):
+                return publish_to_ntfy(
+                    self.config, title, message,
+                    actions=actions, tags=tags, priority=priority,
+                )
+            self.publisher = publish
+        self._lock = threading.Lock()
+        self._seeded = False
+        self._agent_states = {}
+        self._known_gate_ids = set()
+        self._stop_event = None
+        self._thread = None
+
+    @staticmethod
+    def _interval(watcher_cfg):
+        try:
+            value = float(
+                watcher_cfg.get("interval_sec") or DEFAULT_WATCHER_INTERVAL_SEC
+            )
+        except (TypeError, ValueError):
+            value = DEFAULT_WATCHER_INTERVAL_SEC
+        return max(1.0, value)
+
+    def _agent_alert(self, agent, state):
+        name = agent.get("name") or agent.get("id") or "?"
+        summary = str(agent.get("summary") or "").strip()
+        if state == "done":
+            message = "Agent %s selesai." % name
+            tags = None
+        elif state == "error":
+            message = "Agent %s error." % name
+            tags = ["needs-attention"]
+        else:  # waiting
+            message = "Agent %s menunggu persetujuan." % name
+            tags = ["needs-attention"]
+        if summary:
+            message = "%s %s" % (message, summary)
+        if len(message) > 300:
+            message = message[:299].rstrip() + "…"
+        return {
+            "kind": "agent",
+            "id": agent.get("id"),
+            "state": state,
+            "title": self.title,
+            "message": message,
+            "actions": None,
+            "tags": tags,
+        }
+
+    def _gate_alert(self, gate):
+        gate_id = gate.get("id") or ""
+        label = gate.get("title") or gate_id
+        message = "Gate baru: %s" % label
+        run_id = gate.get("runId") or ""
+        if run_id:
+            message += " (run %s)" % run_id
+        return {
+            "kind": "gate",
+            "id": gate_id,
+            "title": self.title,
+            "message": message,
+            "actions": [
+                {
+                    "id": "approve",
+                    "label": "Setuju",
+                    "payload": "gate:%s:approve" % gate_id,
+                    "style": "primary",
+                },
+                {
+                    "id": "reject",
+                    "label": "Tolak",
+                    "payload": "gate:%s:reject" % gate_id,
+                    "style": "danger",
+                },
+            ],
+            "tags": ["needs-attention", "approval"],
+        }
+
+    def poll_once(self):
+        """One poll cycle; returns the list of alerts that were published."""
+        status = self.status_collector(self.config) or {}
+        alerts = []
+        with self._lock:
+            agents = status.get("agents") or []
+            gates = status.get("pendingGates") or []
+            if not self._seeded:
+                for agent in agents:
+                    if agent.get("id"):
+                        self._agent_states[agent["id"]] = str(
+                            agent.get("state") or ""
+                        ).lower()
+                for gate in gates:
+                    if gate.get("id"):
+                        self._known_gate_ids.add(gate["id"])
+                self._seeded = True
+            else:
+                for agent in agents:
+                    agent_id = agent.get("id") or ""
+                    if not agent_id:
+                        continue
+                    previous = self._agent_states.get(agent_id)
+                    state = str(agent.get("state") or "").lower()
+                    self._agent_states[agent_id] = state
+                    if previous == "working" and state in ("done", "error", "waiting"):
+                        alerts.append(self._agent_alert(agent, state))
+                for gate in gates:
+                    gate_id = gate.get("id") or ""
+                    if not gate_id or gate_id in self._known_gate_ids:
+                        continue
+                    self._known_gate_ids.add(gate_id)
+                    alerts.append(self._gate_alert(gate))
+        for alert in alerts:
+            try:
+                self.publisher(
+                    alert["title"],
+                    alert["message"],
+                    actions=alert["actions"],
+                    tags=alert["tags"],
+                )
+            except Exception as exc:
+                sys.stderr.write("bridge: watcher publish failed: %r\n" % exc)
+        return alerts
+
+    def start(self):
+        """Start the daemon polling thread; the first poll seeds the baseline."""
+        if self._thread is not None:
+            return self._thread
+        self._stop_event = threading.Event()
+
+        def _loop():
+            while not self._stop_event.is_set():
+                try:
+                    self.poll_once()
+                except Exception as exc:
+                    sys.stderr.write("bridge: watcher poll failed: %r\n" % exc)
+                self._stop_event.wait(self.interval_sec)
+
+        self._thread = threading.Thread(target=_loop, name="orca-watcher", daemon=True)
+        self._thread.start()
+        return self._thread
+
+    def stop(self):
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+
+# ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
 
@@ -833,35 +1507,67 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
-        path = self.path.split("?", 1)[0]
-        if path == "/health":
-            self._send_json(200, {"ok": True})
-        else:
-            self._send_json(404, {"ok": False, "error": "not found"})
+    def _read_json_body(self):
+        """Read a bounded JSON object body.
 
-    def do_POST(self):
-        path = self.path.split("?", 1)[0]
-        if path != "/webhook":
-            self._send_json(404, {"ok": False, "error": "not found"})
-            return
-
+        Returns (payload, None) on success, or (None, (status, error_obj)).
+        """
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
         if length <= 0 or length > MAX_BODY_BYTES:
-            self._send_json(400, {"ok": False, "error": "invalid content length"})
-            return
-
+            return None, (400, {"ok": False, "error": "invalid content length"})
         raw = self.rfile.read(length)
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            self._send_json(400, {"ok": False, "error": "malformed JSON payload"})
-            return
+            return None, (400, {"ok": False, "error": "malformed JSON payload"})
         if not isinstance(payload, dict):
-            self._send_json(400, {"ok": False, "error": "payload must be a JSON object"})
+            return None, (400, {"ok": False, "error": "payload must be a JSON object"})
+        return payload, None
+
+    def _query_bot_id(self):
+        params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        values = params.get("bot")
+        return values[0] if values else None
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            self._send_json(200, {"ok": True})
+            return
+        config = self.server.bridge_config
+        auth = self.headers.get("Authorization")
+        if path == "/status":
+            if not authorize_host_endpoint(config, auth, self._query_bot_id()):
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            self._send_json(200, collect_orca_status(config))
+            return
+        if path == "/client-config":
+            if not authorize_host_endpoint(config, auth, self._query_bot_id()):
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            self._send_json(200, {"ok": True, "config": build_client_config(config)})
+            return
+        self._send_json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/webhook":
+            self._handle_webhook()
+        elif path == "/notify":
+            self._handle_notify()
+        elif path == "/automations/run":
+            self._handle_automations_run()
+        else:
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+    def _handle_webhook(self):
+        payload, error = self._read_json_body()
+        if error is not None:
+            self._send_json(error[0], error[1])
             return
 
         bot_id = str(payload.get("bot") or "").strip()
@@ -903,18 +1609,86 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 normalized["action_id"] = action_id
             self._send_json(202, {"ok": True, "queued": True})
 
+            gate_action = None
+            if gate_resolve_enabled(config) and normalized["via"] == "action":
+                gate_action = parse_gate_action(text)
+            if gate_action is not None:
+                # Opt-in 1-tap gate resolution from a watch action card.
+                worker = threading.Thread(
+                    target=run_gate_resolve_worker,
+                    args=(config, gate_action[0], gate_action[1], bot_cfg, slots),
+                    daemon=True,
+                )
+            else:
+                worker = threading.Thread(
+                    target=run_worker,
+                    args=(config, normalized, slots),
+                    daemon=True,
+                )
+            worker.start()
+        except Exception as exc:
+            # We still own the slot here: the worker never started (or start()
+            # failed), so release it ourselves. Once the worker is running,
+            # the worker's finally-block owns the release.
+            slots.release()
+            sys.stderr.write("bridge: failed to queue worker: %r\n" % exc)
+
+    def _handle_notify(self):
+        payload, error = self._read_json_body()
+        if error is not None:
+            self._send_json(error[0], error[1])
+            return
+        config = self.server.bridge_config
+        bot_id = str(payload.get("bot") or "").strip()
+        if not authorize_host_endpoint(
+            config, self.headers.get("Authorization"), bot_id or None
+        ):
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+        try:
+            chunks = process_notify(config, payload)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except Exception as exc:
+            self._send_json(502, {"ok": False, "error": str(exc)[:300]})
+            return
+        self._send_json(200, {"ok": True, "chunks": chunks})
+
+    def _handle_automations_run(self):
+        payload, error = self._read_json_body()
+        if error is not None:
+            self._send_json(error[0], error[1])
+            return
+        config = self.server.bridge_config
+        bot_id = str(payload.get("bot") or "").strip()
+        if not authorize_host_endpoint(
+            config, self.headers.get("Authorization"), bot_id or None
+        ):
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+        automation_id = payload.get("id")
+        if not validate_automation_id(automation_id):
+            self._send_json(400, {"ok": False, "error": "invalid automation id"})
+            return
+        slots = get_worker_slots(self.server)
+        if not slots.acquire(blocking=False):
+            self._send_json(429, {"ok": False, "error": "too many concurrent workers"})
+            return
+        try:
+            self._send_json(202, {"ok": True, "queued": True, "id": automation_id})
+            bot_cfg = get_bot_config(config, bot_id) if bot_id else None
             worker = threading.Thread(
-                target=run_worker,
-                args=(config, normalized, slots),
+                target=run_automation_worker,
+                args=(config, automation_id, bot_cfg, slots),
                 daemon=True,
             )
             worker.start()
         except Exception as exc:
             # We still own the slot here: the worker never started (or start()
-            # failed), so release it ourselves. Once the worker is running,
-            # run_worker's finally-block owns the release.
+            # failed), so release it ourselves.
             slots.release()
-            sys.stderr.write("bridge: failed to queue worker: %r\n" % exc)
+            sys.stderr.write("bridge: failed to queue automation worker: %r\n" % exc)
 
     def log_message(self, format, *args):
         sys.stderr.write(
@@ -940,12 +1714,21 @@ def main(argv=None):
     server = ThreadingHTTPServer((host, port), BridgeHandler)
     server.bridge_config = config
     server.worker_slots = threading.BoundedSemaphore(max_concurrent_workers(config))
+    watcher = None
+    if _watcher_enabled(config):
+        watcher = OrcaWatcher(config)
+        watcher.start()
+        sys.stderr.write(
+            "Orca watcher enabled (interval %.0fs)\n" % watcher.interval_sec
+        )
     sys.stderr.write("Orca Wear bridge listening on http://%s:%d\n" % (host, port))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if watcher is not None:
+            watcher.stop()
         server.server_close()
     return 0
 

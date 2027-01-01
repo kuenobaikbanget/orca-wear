@@ -2,9 +2,23 @@
   "listen_host": "127.0.0.1",
   "listen_port": 8788,
   "webhook_token": "change-me-global-token",
+  "host_label": "Local PC",
   "ntfy_base_url": "https://ntfy.sh",
   "ntfy_topic": "your-private-orca-topic",
   "ntfy_token": "",
+  "client_ntfy_token": "",
+  "client_config": {
+    "ntfy_base_url": "https://ntfy.sh",
+    "ntfy_topic": "your-private-orca-topic",
+    "ntfy_token": ""
+  },
+  "allow_gate_resolve": false,
+  "watcher": {
+    "enabled": false,
+    "interval_sec": 30,
+    "title": "Orca",
+    "allow_gate_resolve": false
+  },
   "max_reply_chars": 1200,
   "max_reply_chunks": 6,
   "preserve_inline_markdown": false,
@@ -22,7 +36,10 @@
       "orca_bin": "orca",
       "max_reply_chars": 1500,
       "max_reply_chunks": 8,
-      "preserve_inline_markdown": true
+      "preserve_inline_markdown": true,
+      "accent_hex": "#38BDF8",
+      "public_webhook_url": "https://bridge.example.com/webhook",
+      "quick_replies": ["Status hari ini?", "Ringkas pesan terakhir"]
     },
     "ops": {
       "display_name": "Ops Bot",
