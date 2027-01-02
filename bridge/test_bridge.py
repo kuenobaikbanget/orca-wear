@@ -84,6 +84,22 @@ def http_post(url, payload, token=None, raw_body=None):
             exc.close()
 
 
+def http_put(url, payload, token=None, raw_body=None):
+    data = raw_body if raw_body is not None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method="PUT")
+    request.add_header("Content-Type", "application/json")
+    if token is not None:
+        request.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        finally:
+            exc.close()
+
+
 def http_get(url):
     with urllib.request.urlopen(url, timeout=10) as response:
         return response.status, json.loads(response.read().decode("utf-8"))
@@ -3781,6 +3797,438 @@ class GroupBotAgentUnavailableFallbackTest(unittest.TestCase):
         events = poller.poll_once(force=True)
         self.assertEqual(1, len(events))
         self.assertEqual(["**Pixa:** Render selesai!"], published)
+
+
+# ---------------------------------------------------------------------------
+# OTA push and one-time pairing endpoints
+# ---------------------------------------------------------------------------
+
+class ClientConfigPutEndpointTest(unittest.TestCase):
+
+    def setUp(self):
+        self.config = make_config(
+            0,
+            ntfy_token="WRITE-ONLY-NTFY",
+            client_config={
+                "ntfy_token": "RO-OLD",
+                "bots": [
+                    {"id": "Cola", "name": "Old Cola", "webhookToken": "BOT-OLD"},
+                    {"id": "betmen", "name": "Old Betmen", "webhook_token": "BET-OLD"},
+                ],
+            },
+        )
+        self.server, self.port = start_server(bridge.BridgeHandler, self.config)
+        self.base = "http://127.0.0.1:%d" % self.port
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _payload(self):
+        return {
+            "ntfyBaseUrl": "https://ntfy.example.com",
+            "ntfyTopic": "new-topic",
+            "ntfyToken": "",
+            "bots": [
+                {
+                    "id": "cola",
+                    "name": "  New Cola  ",
+                    "host": " PC ",
+                    "accentHex": " #AABBCC ",
+                    "webhookUrl": "https://bridge.example.com/webhook",
+                    "webhookToken": "",
+                    "quickReplies": [
+                        " one ", "", "two", "one", "x" * 40,
+                        "3", "4", "5", "6", "7",
+                    ],
+                    "command": "must-not-be-copied",
+                    "session_id": "must-not-be-copied",
+                },
+                {
+                    "id": "betmen",
+                    "name": "New Betmen",
+                    "webhook_url": "http://localhost:10000/webhook",
+                    "webhook_token": "NEW-BOT",
+                    "quick_replies": [],
+                },
+            ],
+        }
+
+    def test_put_requires_only_global_token_and_fails_closed(self):
+        for token in (None, "wrong", "cola-secret"):
+            with self.subTest(token=token):
+                status, body = http_put(
+                    self.base + "/client-config", self._payload(), token=token
+                )
+                self.assertEqual(401, status)
+                self.assertEqual("unauthorized", body["error"])
+        self.config["webhook_token"] = ""
+        status, _ = http_put(
+            self.base + "/client-config", self._payload(), token="global-secret"
+        )
+        self.assertEqual(401, status)
+
+    def test_put_normalizes_preserves_secrets_hots_reload_and_preserves_server_config(self):
+        server_before = json.loads(json.dumps({
+            key: value for key, value in self.config.items() if key != "client_config"
+        }))
+        status, body = http_put(
+            self.base + "/client-config", self._payload(), token="global-secret"
+        )
+        self.assertEqual(200, status)
+        self.assertTrue(body["ok"])
+        self.assertEqual(2, body["botCount"])
+        self.assertFalse(body["persisted"])
+        self.assertIn("warning", body)
+        cfg = body["config"]
+        self.assertEqual("RO-OLD", cfg["ntfyToken"])
+        cola, betmen = cfg["bots"]
+        self.assertEqual("New Cola", cola["name"])
+        self.assertEqual("BOT-OLD", cola["webhookToken"])
+        self.assertEqual("NEW-BOT", betmen["webhookToken"])
+        self.assertEqual("#AABBCC", cola["accentHex"])
+        self.assertEqual(6, len(cola["quickReplies"]))
+        self.assertEqual(["one", "two"], cola["quickReplies"][:2])
+        self.assertTrue(all(len(reply) <= 32 for reply in cola["quickReplies"]))
+        dumped = json.dumps(body)
+        for secret in ("WRITE-ONLY-NTFY", "global-secret", "must-not-be-copied"):
+            self.assertNotIn(secret, dumped)
+        server_after = {
+            key: value for key, value in self.config.items() if key != "client_config"
+        }
+        self.assertEqual(server_before, server_after)
+
+        get_status, get_body = http_get_auth(
+            self.base + "/client-config", token="global-secret"
+        )
+        self.assertEqual(200, get_status)
+        self.assertEqual("New Cola", get_body["config"]["bots"][0]["name"])
+
+    def test_put_accepts_wrapper_snake_case_and_normalizes_groups(self):
+        payload = {
+            "config": {
+                "ntfy_base_url": "https://ntfy.example.com",
+                "ntfy_topic": "group-topic",
+                "ntfy_token": "RO-NEW",
+                "bots": [{
+                    "id": "group",
+                    "name": "Group",
+                    "webhook_url": "http://localhost:10000/webhook",
+                    "isGroup": True,
+                    "members": [
+                        {"id": "tiko", "name": " Tiko ", "accentColor": "#fff"},
+                        {"id": "pixa", "name": ""},
+                    ],
+                    "defaultMember": "PIXA",
+                    "quickReplies": [],
+                }],
+            }
+        }
+        status, body = http_put(
+            self.base + "/client-config", payload, token="global-secret"
+        )
+        self.assertEqual(200, status)
+        cfg = body["config"]
+        self.assertEqual("RO-NEW", cfg["ntfyToken"])
+        group = cfg["bots"][0]
+        self.assertTrue(group["isGroup"])
+        self.assertEqual("pixa", group["defaultMember"])
+        self.assertEqual(["tiko", "pixa"], [m["id"] for m in group["members"]])
+        self.assertEqual("pixa", group["members"][1]["name"])
+        self.assertEqual([], group["quickReplies"])
+
+    def test_put_preserves_explicit_non_group_flag(self):
+        status, body = http_put(
+            self.base + "/client-config",
+            {"bots": [{"id": "group", "name": "Group", "isGroup": False, "members": []}]},
+            token="global-secret",
+        )
+        self.assertEqual(200, status)
+        self.assertIs(False, body["config"]["bots"][0]["isGroup"])
+
+    def test_put_rejects_malformed_and_invalid_payloads(self):
+        too_many = [
+            {"id": "bot%d" % index, "name": "Bot"}
+            for index in range(51)
+        ]
+        cases = [
+            (None, b"{"),
+            ([], None),
+            ({"bots": {}}, None),
+            ({"bots": too_many}, None),
+            ({"ntfyBaseUrl": "ftp://bad", "bots": []}, None),
+            ({"bots": [{"id": "-bad", "name": "Bad"}]}, None),
+            ({"bots": [{"id": "good", "name": " "}]}, None),
+            ({"bots": [{"id": "good", "name": "Good", "webhookUrl": "file:///tmp/x"}]}, None),
+            ({"bots": [{"id": "good", "name": "Good", "quickReplies": "bad"}]}, None),
+            ({"bots": [{"id": "good", "name": "Good", "isGroup": True,
+                        "members": [{"id": "bad id", "name": "Bad"}]}]}, None),
+            ({"bots": [{"id": "good", "name": "Good", "isGroup": True,
+                        "members": [{"id": "tiko", "name": "Tiko"}],
+                        "defaultMember": "missing"}]}, None),
+        ]
+        for payload, raw in cases:
+            with self.subTest(payload=payload, raw=raw):
+                status, body = http_put(
+                    self.base + "/client-config", payload,
+                    token="global-secret", raw_body=raw,
+                )
+                self.assertEqual(400, status)
+                self.assertFalse(body["ok"])
+
+    def test_sidecar_persistence_mode_and_startup_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bridge.config.json")
+            base_config = make_config(0, ntfy_token="WRITE-ONLY-NTFY")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(base_config, handle)
+            config = bridge.load_config(path)
+            server, port = start_server(bridge.BridgeHandler, config)
+            server.config_path = path
+            try:
+                status, body = http_put(
+                    "http://127.0.0.1:%d/client-config" % port,
+                    self._payload(), token="global-secret",
+                )
+                self.assertEqual(200, status)
+                self.assertTrue(body["persisted"])
+                self.assertNotIn("warning", body)
+                sidecar = os.path.join(tmp, "client_config.override.json")
+                self.assertTrue(os.path.isfile(sidecar))
+                self.assertEqual(0o600, stat.S_IMODE(os.stat(sidecar).st_mode))
+                with open(sidecar, encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                self.assertEqual("new-topic", saved["ntfyTopic"])
+                self.assertNotIn("webhook_token", saved)
+                self.assertNotIn("WRITE-ONLY-NTFY", json.dumps(saved))
+                with open(path, encoding="utf-8") as handle:
+                    self.assertNotIn("client_config", json.load(handle))
+
+                reloaded = bridge.load_config(path)
+                self.assertEqual(saved, reloaded["client_config"])
+                self.assertEqual(
+                    "new-topic", bridge.build_client_config(reloaded)["ntfyTopic"]
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_unreadable_sidecar_warns_and_keeps_base_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bridge.config.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(make_config(0), handle)
+            with open(os.path.join(tmp, "client_config.override.json"), "w") as handle:
+                handle.write("not-json")
+            with mock.patch.object(bridge.sys, "stderr") as stderr:
+                loaded = bridge.load_config(path)
+            self.assertNotIn("client_config", loaded)
+            self.assertTrue(stderr.write.called)
+
+    def test_sidecar_write_failure_keeps_memory_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.server.config_path = os.path.join(tmp, "bridge.config.json")
+            with mock.patch.object(bridge.os, "replace", side_effect=OSError("read-only")):
+                status, body = http_put(
+                    self.base + "/client-config", self._payload(), token="global-secret"
+                )
+            self.assertEqual(200, status)
+            self.assertFalse(body["persisted"])
+            self.assertIn("read-only", body["warning"])
+            self.assertEqual("New Cola", self.config["client_config"]["bots"][0]["name"])
+            self.assertFalse(
+                os.path.exists(os.path.join(tmp, "client_config.override.json.tmp"))
+            )
+
+
+class PairingEndpointTest(unittest.TestCase):
+
+    def setUp(self):
+        self.config = make_config(
+            0,
+            ntfy_token="WRITE-ONLY-NTFY",
+            client_config={
+                "ntfy_base_url": "https://ntfy.example.com",
+                "ntfy_topic": "paired-topic",
+                "ntfy_token": "RO-TOKEN",
+                "bots": [{
+                    "id": "cola",
+                    "name": "Cola",
+                    "webhookUrl": "https://bridge.example.com/webhook",
+                    "webhookToken": "BOT-TOKEN",
+                    "command": "never-copy-this",
+                }],
+            },
+        )
+        self.server, self.port = start_server(bridge.BridgeHandler, self.config)
+        self.base = "http://127.0.0.1:%d" % self.port
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _create(self, payload=None, token="global-secret", code=482917):
+        with mock.patch.object(bridge.secrets, "randbelow", return_value=code):
+            return http_post(
+                self.base + "/pair/create", payload or {}, token=token
+            )
+
+    def test_create_auth_claim_normalization_single_use_and_secret_hygiene(self):
+        for token in (None, "cola-secret"):
+            status, _ = self._create(token=token)
+            self.assertEqual(401, status)
+        before_ms = int(time.time() * 1000)
+        status, created = self._create()
+        self.assertEqual(200, status)
+        self.assertEqual("482917", created["code"])
+        self.assertEqual(180, created["ttlSeconds"])
+        self.assertGreaterEqual(created["expiresAtMs"], before_ms + 179_000)
+        self.assertLessEqual(created["expiresAtMs"], int(time.time() * 1000) + 181_000)
+
+        status, claimed = http_post(
+            self.base + "/pair/claim", {"code": "482-917"}, token=None
+        )
+        self.assertEqual(200, status)
+        self.assertEqual("RO-TOKEN", claimed["config"]["ntfyToken"])
+        self.assertEqual("BOT-TOKEN", claimed["config"]["bots"][0]["webhookToken"])
+        dumped = json.dumps(claimed)
+        self.assertNotIn("WRITE-ONLY-NTFY", dumped)
+        self.assertNotIn("never-copy-this", dumped)
+        status, _ = http_post(self.base + "/pair/claim", {"code": "482917"})
+        self.assertEqual(404, status)
+
+        status, _ = self._create(code=482917)
+        self.assertEqual(200, status)
+        status, _ = http_post(self.base + "/pair/claim", {"code": "482 917"})
+        self.assertEqual(200, status)
+
+    def test_create_accepts_empty_body_and_rejects_non_finite_ttl(self):
+        with mock.patch.object(bridge.secrets, "randbelow", return_value=555555):
+            status, body = http_post(
+                self.base + "/pair/create", None,
+                token="global-secret", raw_body=b"",
+            )
+        self.assertEqual(200, status)
+        self.assertEqual("555555", body["code"])
+        status, _ = http_post(
+            self.base + "/pair/create", {"ttlSeconds": float("inf")},
+            token="global-secret",
+        )
+        self.assertEqual(400, status)
+
+    def test_claim_rejects_missing_malformed_and_unknown_codes(self):
+        for payload in ({}, {"code": "12345"}, {"code": "abcdef"}, {"code": 482917}):
+            with self.subTest(payload=payload):
+                status, _ = http_post(self.base + "/pair/claim", payload)
+                self.assertEqual(400, status)
+        status, body = http_post(self.base + "/pair/claim", {"code": "000000"})
+        self.assertEqual(404, status)
+        self.assertEqual("invalid or expired pairing code", body["error"])
+
+    def test_create_validates_supplied_config_preserves_secrets_and_clamps_ttl(self):
+        status, _ = self._create({
+            "config": {"ntfy_base_url": "ftp://bad", "bots": []}
+        })
+        self.assertEqual(400, status)
+        status, created = self._create({
+            "ttlSeconds": 1,
+            "config": {
+                "ntfy_base_url": "https://ntfy.example.com",
+                "ntfy_topic": "paired-topic",
+                "ntfy_token": "",
+                "bots": [{"id": "COLA", "name": "Cola", "webhookToken": ""}],
+            },
+        }, code=222222)
+        self.assertEqual(200, status)
+        self.assertEqual(60, created["ttlSeconds"])
+        status, claimed = http_post(self.base + "/pair/claim", {"code": "222222"})
+        self.assertEqual(200, status)
+        self.assertEqual("RO-TOKEN", claimed["config"]["ntfyToken"])
+        self.assertEqual("BOT-TOKEN", claimed["config"]["bots"][0]["webhookToken"])
+        status, created = self._create({"ttlSeconds": 999}, code=333333)
+        self.assertEqual(200, status)
+        self.assertEqual(600, created["ttlSeconds"])
+
+    def test_five_failed_claims_wipe_sessions_and_lock_out(self):
+        with mock.patch.object(bridge.secrets, "randbelow", side_effect=[111111, 222222]):
+            for _ in range(2):
+                status, _ = http_post(
+                    self.base + "/pair/create", {}, token="global-secret"
+                )
+                self.assertEqual(200, status)
+        body = {}
+        for attempt in range(1, 6):
+            status, body = http_post(self.base + "/pair/claim", {"code": "999999"})
+            self.assertEqual(429 if attempt == 5 else 404, status)
+        self.assertEqual(bridge.PAIRING_LOCKOUT_ERROR, body["error"])
+        for code in ("111111", "222222"):
+            status, body = http_post(self.base + "/pair/claim", {"code": code})
+            self.assertEqual(429, status)
+            self.assertEqual(bridge.PAIRING_LOCKOUT_ERROR, body["error"])
+
+    def test_pairing_sessions_are_never_written_to_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.server.config_path = os.path.join(tmp, "bridge.config.json")
+            status, created = self._create(code=444444)
+            self.assertEqual(200, status)
+            status, _ = http_post(
+                self.base + "/pair/claim", {"code": created["code"]}
+            )
+            self.assertEqual(200, status)
+            self.assertEqual([], os.listdir(tmp))
+
+
+class PairingStoreTest(unittest.TestCase):
+
+    def test_ttl_expiry_and_cap_evicts_oldest(self):
+        now = [1000.0]
+        store = bridge.PairingStore(clock=lambda: now[0])
+        with mock.patch.object(bridge.secrets, "randbelow", return_value=42):
+            created = store.create({"bots": []}, ttl_seconds=1)
+        self.assertEqual(60, created["ttlSeconds"])
+        now[0] += 61
+        self.assertEqual(("invalid", None), store.claim("000042"))
+
+        store = bridge.PairingStore(clock=lambda: 1000.0)
+        with mock.patch.object(
+            bridge.secrets, "randbelow", side_effect=[1, 2, 3, 4]
+        ):
+            for value in range(4):
+                store.create({"value": value})
+        self.assertEqual("invalid", store.claim("000001")[0])
+        status, config = store.claim("000004")
+        self.assertEqual("ok", status)
+        self.assertEqual({"value": 3}, config)
+
+    def test_success_resets_failures_and_lockout_expires_after_wipe(self):
+        now = [1000.0]
+        store = bridge.PairingStore(clock=lambda: now[0])
+        with mock.patch.object(
+            bridge.secrets, "randbelow", side_effect=[333333, 444444]
+        ):
+            store.create({"name": "target"})
+            store.create({"name": "other"})
+        for _ in range(4):
+            self.assertEqual("invalid", store.claim("999999")[0])
+        self.assertEqual("ok", store.claim("333333")[0])
+        for attempt in range(1, 6):
+            status, _ = store.claim("999999")
+            self.assertEqual("lockout" if attempt == 5 else "invalid", status)
+        now[0] += 59
+        self.assertEqual("lockout", store.claim("444444")[0])
+        now[0] += 1
+        self.assertEqual("invalid", store.claim("444444")[0])
+
+    def test_claim_compares_every_active_code_without_early_exit(self):
+        store = bridge.PairingStore(clock=lambda: 1000.0)
+        with mock.patch.object(bridge.secrets, "randbelow", side_effect=[1, 2, 3]):
+            for _ in range(3):
+                store.create({"bots": []})
+        with mock.patch.object(
+            bridge.hmac, "compare_digest", side_effect=lambda left, right: left == right
+        ) as compare:
+            self.assertEqual("invalid", store.claim("999999")[0])
+        self.assertEqual(3, compare.call_count)
 
 
 if __name__ == "__main__":

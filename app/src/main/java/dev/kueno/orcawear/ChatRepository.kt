@@ -16,6 +16,7 @@ import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.ConfigSyncUiState
 import dev.kueno.orcawear.model.MessageSender
 import dev.kueno.orcawear.model.NtfyEvent
+import dev.kueno.orcawear.model.PairWatchUiState
 import dev.kueno.orcawear.model.SendStatus
 import dev.kueno.orcawear.model.SyncState
 import dev.kueno.orcawear.model.VoiceLanguage
@@ -64,7 +65,8 @@ data class ChatRepositoryState(
     val pendingAttentionBotIds: Set<String> = emptySet(),
     val lastOutgoingAtMs: Long = 0L,
     val bridgeStatus: BridgeStatusUiState = BridgeStatusUiState(),
-    val configSync: ConfigSyncUiState = ConfigSyncUiState()
+    val configSync: ConfigSyncUiState = ConfigSyncUiState(),
+    val pairWatch: PairWatchUiState = PairWatchUiState()
 )
 
 /**
@@ -103,6 +105,7 @@ class ChatRepository(private val application: Application) {
     private val awaitingReplyTimeoutJobs = ConcurrentHashMap<String, Job>()
     private val statusRequestSeq = AtomicInteger(0)
     private val configSyncInFlight = AtomicBoolean(false)
+    private val pairingInFlight = AtomicBoolean(false)
 
     // Transient external input (system voice recognizer / RemoteInput keyboard)
     // tracking: while set, a backgrounded MainActivity is treated as a short
@@ -405,6 +408,123 @@ class ChatRepository(private val application: Application) {
                 it
             } else {
                 it.copy(configSync = ConfigSyncUiState())
+            }
+        }
+    }
+
+    /** Claims a one-time code and applies the returned config without ADB. */
+    fun pairWithBridge(rawInput: String) {
+        if (!pairingInFlight.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val fallback = pairingFallbackBridgeUrl(_state.value.config)
+                val parsed = BridgeClient.parsePairingInput(rawInput, fallback)
+                if (parsed == null) {
+                    _state.update {
+                        it.copy(
+                            pairWatch = PairWatchUiState(
+                                SyncState.ERROR,
+                                "Format tidak valid. Tempel link#kode atau 6 digit kode."
+                            )
+                        )
+                    }
+                    haptics.play(HapticCue.ERROR)
+                    return@launch
+                }
+                _state.update {
+                    it.copy(pairWatch = PairWatchUiState(SyncState.LOADING, "Menghubungkan…"))
+                }
+                when (val result = bridgeClient.claimPairing(parsed.bridgeBaseUrl, parsed.code)) {
+                    is BridgeConfigSyncResult.Success -> {
+                        val latest = _state.value
+                        val merged = ConfigLoader.mergeSyncedConfig(
+                            current = latest.config,
+                            synced = result.config,
+                            explicitQuickReplyBotIds = result.explicitQuickReplyBotIds,
+                            explicitAccentBotIds = result.explicitAccentBotIds,
+                            explicitNtfyBaseUrl = result.explicitNtfyBaseUrl,
+                            explicitGroupBotIds = result.explicitGroupBotIds
+                        )
+                        if (!ConfigLoader.saveExternalConfig(application, merged)) {
+                            _state.update {
+                                it.copy(
+                                    pairWatch = PairWatchUiState(
+                                        SyncState.ERROR,
+                                        "Gagal menyimpan config"
+                                    )
+                                )
+                            }
+                            haptics.play(HapticCue.ERROR)
+                            return@launch
+                        }
+                        configFingerprint = ConfigLoader.configFingerprint(
+                            ConfigLoader.externalConfigFile(application)
+                        )
+                        val resolvedBotId = resolveBotId(merged, latest.activeBotId)
+                        val updatedSettings = store.updateSettings {
+                            it.copy(activeBotId = resolvedBotId)
+                        }
+                        val messages = store.getMessages(resolvedBotId)
+                        val messageCounts = store.getMessageCounts(merged.bots.map { bot -> bot.id })
+                        _state.update { state ->
+                            state.copy(
+                                config = merged,
+                                configSource = ConfigSource.EXTERNAL_LOCAL,
+                                settings = updatedSettings,
+                                activeBotId = resolvedBotId,
+                                messages = messages,
+                                messageCounts = messageCounts,
+                                unreadCountsByBot = store.getUnreadCounts(),
+                                pendingAttentionBotIds = store.getPendingAttentionBotIds(),
+                                pairWatch = PairWatchUiState(
+                                    SyncState.SUCCESS,
+                                    "Terhubung (${merged.bots.size} bot)"
+                                )
+                            )
+                        }
+                        restartStreamIfActive()
+                        if (_state.value.isAppInForeground) {
+                            startForegroundStream()
+                        }
+                        runCatching {
+                            TileService.getUpdater(application).requestUpdate(OrcaWearTileService::class.java)
+                        }
+                        ComplicationUpdater.requestUpdate(application)
+                        haptics.play(HapticCue.SENT)
+                    }
+                    is BridgeConfigSyncResult.DemoMode -> {
+                        _state.update {
+                            it.copy(
+                                pairWatch = PairWatchUiState(
+                                    SyncState.ERROR,
+                                    DEMO_MODE_BRIDGE_MESSAGE
+                                )
+                            )
+                        }
+                        haptics.play(HapticCue.ERROR)
+                    }
+                    is BridgeConfigSyncResult.Failure -> {
+                        _state.update {
+                            it.copy(
+                                pairWatch = PairWatchUiState(SyncState.ERROR, result.reason)
+                            )
+                        }
+                        haptics.play(HapticCue.ERROR)
+                    }
+                }
+            } finally {
+                pairingInFlight.set(false)
+            }
+        }
+    }
+
+    /** Resets transient pairing feedback without cancelling an active claim. */
+    fun clearPairFeedback() {
+        _state.update {
+            if (it.pairWatch.syncState == SyncState.LOADING) {
+                it
+            } else {
+                it.copy(pairWatch = PairWatchUiState())
             }
         }
     }
@@ -996,6 +1116,13 @@ class ChatRepository(private val application: Application) {
         private val WHITESPACE_REGEX = Regex("\\s+")
 
         const val DEMO_MODE_BRIDGE_MESSAGE = "Mode demo — webhook belum diisi"
+
+        /** First valid bot webhook transformed into its bridge base URL. */
+        internal fun pairingFallbackBridgeUrl(config: AppConfig): String? {
+            return config.bots.asSequence()
+                .mapNotNull { bot -> BridgeClient.deriveBridgeBaseUrl(bot.webhookUrl) }
+                .firstOrNull()
+        }
 
         /**
          * Pure helper (unit-tested): shortens a raw bridge/webhook error reason to

@@ -41,6 +41,7 @@
 ### Security & Bridge
 - **Backup & Token Hardening** — Excludes `bots.local.json` and local chat history from Android cloud backup and device-to-device transfer (`dataExtractionRules` / `fullBackupContent`), and only attaches the `ntfy` Bearer token when an image attachment matches `ntfyBaseUrl`.
 - **Zero-Dependency Python Bridge (`bridge/`)** — Optional stdlib-only HTTP server supporting `orca_agent` and arbitrary `command` runners, markdown pipe-table conversion, ordered `[1/N]` reply chunking, constant-time Bearer auth, `30s` pre-auth read timeout, and bounded worker concurrency.
+- **Zero-ADB Setup & OTA Config** — Pull config with **Sinkronkan Config**, push it with authenticated `PUT /client-config`, or pair a fresh watch using a one-time six-digit code, RemoteInput phone paste, or the on-watch numpad.
 
 ---
 
@@ -146,9 +147,16 @@ rm -f /tmp/orca-wear-release-signed.apk
    ADB_SERIAL=<WATCH_IP>:<DEBUG_PORT> ./scripts/push-config.sh
    ```
 
+5. *(Optional — no ADB)* Create a one-time code on the bridge host, then open **Hubungkan / Pair Jam → Tempel Link / Kode** on the watch and paste the shown `https://bridge.example.com#482917` link. Watches with an existing bridge URL can type the six digits directly on the numpad:
+   ```bash
+   curl -X POST http://127.0.0.1:8788/pair/create \
+     -H "Authorization: Bearer $WEBHOOK_TOKEN" \
+     -H "Content-Type: application/json" -d '{}'
+   ```
+
 | Priority | Location | Notes |
 | :---: | :--- | :--- |
-| **1** | `/sdcard/Android/data/dev.kueno.orcawear/files/bots.local.json` | Runtime override pushed via ADB |
+| **1** | `/sdcard/Android/data/dev.kueno.orcawear/files/bots.local.json` | Runtime override pushed via ADB, OTA sync, or pairing |
 | **2** | `app/src/main/assets/bots.local.json` | Optional local build-time override (gitignored) |
 | **3** | `app/src/main/assets/bots.example.json` | Bundled demo mode fallback |
 
@@ -213,7 +221,7 @@ rm -f /tmp/orca-wear-release-signed.apk
 
 ## Bridge Server
 
-Optional zero-dependency Python 3 server (`bridge/`) that receives watch webhooks, executes bots (`orca_agent` or any `command`), cleans & splits replies for small watch screens, and publishes them to `ntfy`.
+Optional zero-dependency Python 3 server (`bridge/`) that receives watch webhooks, executes bots (`orca_agent` or any `command`), cleans & splits replies for small watch screens, and publishes them to `ntfy`. It also provides authenticated OTA config push (`PUT /client-config`) and one-time watch pairing (`POST /pair/create`, public `POST /pair/claim`). OTA updates hot-reload and persist to a mode-`0600` sidecar; pairing codes are memory-only and single-use.
 
 ```bash
 cd bridge
@@ -223,7 +231,7 @@ python3 orca_wear_bridge.py                        # listens on http://127.0.0.1
 python3 -m unittest discover -s bridge -v          # run unit tests
 ```
 
-> **Note:** The bridge loads `bridge.config.json` once at startup. Always restart the service on every host after updating code or rotating tokens.
+> **Note:** Runner config loads once at startup; restart after code, runner-config, or token changes. `PUT /client-config` is the exception: watch config hot-reloads immediately and is overlaid from `client_config.override.json` on subsequent starts.
 
 See [`bridge/README.md`](bridge/README.md) for systemd, Tailscale Funnel, Caddy, and Cloudflare Tunnel setup guides.
 

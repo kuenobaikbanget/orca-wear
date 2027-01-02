@@ -252,3 +252,10 @@ data class ConfigSyncUiState(
     val syncState: SyncState = SyncState.IDLE,
     val message: String? = null
 )
+
+@Immutable
+@Serializable
+data class PairWatchUiState(
+    val syncState: SyncState = SyncState.IDLE,
+    val message: String? = null
+)

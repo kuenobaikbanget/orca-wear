@@ -37,19 +37,24 @@ Python 3.8+ standard library only — no pip installs, no virtualenv required.
   `max_reply_chunks` bubbles are sent — when content is left over, the last chunk
   ends with `… (lanjutan di Orca)`.
 
-Host-level endpoints (auth: `Authorization: Bearer <token>`, where `<token>` is the
-global `webhook_token` **or** any configured bot token — checked with
-`hmac.compare_digest` over all candidates without early exit, failing closed when
-no token is configured; when the request carries a `bot` field/`?bot=` that matches
-a configured bot, either that bot's token or the global `webhook_token` is accepted,
-while sibling bots' tokens are rejected):
+Host-level endpoints:
 
 - `POST /notify` → proactive push hook (see below)
 - `GET /status` → live Orca agents / automations / pending gates (see below)
 - `POST /automations/run` → 1-tap Orca automation trigger (see below)
 - `GET /client-config` → safe OTA watch config sync (see below)
+- `PUT /client-config` → authenticated OTA config push + sidecar persistence
+- `POST /pair/create` → create a one-time watch pairing code (global admin token only)
+- `POST /pair/claim` → public, single-use code exchange for the watch config
 
-All four return `401 {"ok": false, "error": "unauthorized"}` on missing/wrong tokens.
+For `/notify`, `/status`, `/automations/run`, and `GET /client-config`, auth accepts
+the global `webhook_token` or any configured bot token. When a matching `bot` field or
+`?bot=` is supplied, only that bot's token or the global token is accepted; sibling
+bot tokens are rejected. **`PUT /client-config` and `POST /pair/create` are stricter: they accept
+ONLY the global `webhook_token`; per-bot tokens are rejected.** Auth is fail-closed
+and uses `hmac.compare_digest`. `/pair/claim` is public because the one-time code is
+the credential. Protected endpoints return
+`401 {"ok": false, "error": "unauthorized"}` on missing/wrong tokens.
 
 ## Host endpoints
 
@@ -151,6 +156,85 @@ fields like `session_id`/`argv`/`command`/`orca_bin` never leave the host. Expli
 authenticated only with a per-bot token never receive sibling bots' tokens (only
 the global `webhook_token` receives the full list).
 `ntfyBaseUrl`/`ntfyTopic` come from `client_config.*` first, then top-level.
+Camel-case (`ntfyBaseUrl`, `ntfyToken`) and snake-case (`ntfy_base_url`,
+`ntfy_token`) client override keys are both accepted.
+
+### `PUT /client-config` — OTA push + hot reload
+
+Requires **only** the global `webhook_token` (per-bot tokens get `401`). The bounded
+JSON body can be an `AppConfig` directly or `{"config": AppConfig}`; camelCase and
+snake_case fields are accepted. Bots are limited to 50, ids to
+`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, URLs to blank or valid HTTP(S), and quick replies
+to six deduplicated entries of at most 32 characters. Group member ids and
+`defaultMember` references are validated too; malformed payloads return `400`.
+
+```bash
+curl -X PUT http://127.0.0.1:8788/client-config \
+  -H "Authorization: Bearer $WEBHOOK_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"config":{"ntfyBaseUrl":"https://ntfy.example.com",
+       "ntfyTopic":"private-topic","ntfyToken":"watch-ro-token",
+       "bots":[{"id":"assistant","name":"Assistant",
+                "webhookUrl":"https://bridge.example.com/webhook",
+                "webhookToken":"bot-token","quickReplies":["Status?"]}]}}'
+```
+
+Only `config["client_config"]` changes. Top-level runner config (`bots`, `command`,
+`argv`, `session_id`, `orca_bin`), `webhook_token`, and the bridge's write-only
+`ntfy_token` are never modified or copied into the watch payload. Blank incoming
+`ntfyToken`/`webhookToken` values preserve the corresponding existing client secret
+(bot matching is case-insensitive). Updates are lock-protected and immediately
+visible to `GET /client-config`.
+
+When `--config` is set, the normalized override is written atomically to
+`<config_dir>/client_config.override.json` via a mode-`0600` `.tmp` file and
+`os.replace`. Startup overlays this sidecar automatically; an unreadable sidecar
+logs a warning without preventing startup. Keep this file private because it can
+contain watch read tokens and bot webhook tokens. If persistence is unavailable,
+the in-memory update still succeeds and the response contains `"persisted": false`
+plus a `warning`.
+
+Success response:
+
+```json
+{"ok":true,"botCount":1,"persisted":true,"config":{"ntfyBaseUrl":"...","bots":[]}}
+```
+
+### `POST /pair/create` + `POST /pair/claim` — zero-ADB watch pairing
+
+`POST /pair/create` requires the same strict global admin token as OTA push. Its
+optional body is `{"config": AppConfig, "ttlSeconds": 180}`; supplied config uses
+the exact same validation and secret preservation as `PUT /client-config`. When
+`config` is omitted, the current safe `build_client_config()` payload is used.
+
+```bash
+curl -X POST http://127.0.0.1:8788/pair/create \
+  -H "Authorization: Bearer $WEBHOOK_TOKEN" \
+  -H "Content-Type: application/json" -d '{}'
+# {"ok":true,"code":"482917","expiresAtMs":1735689780000,"ttlSeconds":180}
+```
+
+On the watch, open **Hubungkan / Pair Jam → Tempel Link / Kode** and paste
+`https://bridge.example.com#482917` using Wear OS RemoteInput (including **Ketik di
+ponsel**). If the watch already has a valid bot webhook URL, the sheet also shows a
+six-digit numpad; entering six digits submits automatically and needs no phone.
+
+The watch calls the public claim endpoint (spaces and hyphens are ignored):
+
+```bash
+curl -X POST http://127.0.0.1:8788/pair/claim \
+  -H "Content-Type: application/json" -d '{"code":"482-917"}'
+# {"ok":true,"config":{...AppConfig...}}
+```
+
+Codes are six numeric digits generated with `secrets.randbelow`, default to 180s
+(TTL clamped to 60..600s), and are strictly single-use. At most three sessions are
+active (expired entries are evicted first, then the oldest). Comparisons cover all
+active codes with `hmac.compare_digest`. Five failed claims wipe **all** sessions
+and activate a 60-second lockout returning `429`; a successful claim consumes the
+session and resets the failure counter. Invalid/expired codes return `404`, malformed
+codes return `400`. Pairing sessions are memory-only and never written to disk; the
+bridge's write-only `ntfy_token` and server runner fields are never returned.
 
 ### Optional built-in watcher + gate resolve
 
@@ -487,6 +571,8 @@ compatibility), last-chunk-only action attachment in `process_webhook`, and
 `actionId` → `ORCA_ACTION_ID` forwarding, the Phase 2 host endpoints (`/notify`,
 `/status`, `/automations/run`, `/client-config` — fail-closed auth, chunking and
 action merging, status normalization with graceful CLI degradation, automation id
-validation and 429 slot bounding, client-config secret hygiene), the `OrcaWatcher`
+validation and 429 slot bounding, client-config secret hygiene), OTA push validation,
+blank-secret preservation, atomic sidecar reload/failure fallback, one-time pairing
+(TTL, single use, normalization, cap, lockout and write-token hygiene), the `OrcaWatcher`
 baseline seeding and agent/gate alerts, and opt-in `gate:<id>:approve|reject`
 resolution.

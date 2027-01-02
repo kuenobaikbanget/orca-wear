@@ -21,6 +21,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 
+data class ParsedPairingInput(val bridgeBaseUrl: String, val code: String)
+
 sealed class BridgeStatusResult {
     data class Success(val snapshot: BridgeStatusSnapshot) : BridgeStatusResult()
     data object DemoMode : BridgeStatusResult()
@@ -129,23 +131,7 @@ class BridgeClient(
                         return@use BridgeConfigSyncResult.Failure("HTTP ${response.code}")
                     }
                     val body = response.body?.string().orEmpty()
-                    val parsed = runCatching {
-                        json.decodeFromString(BridgeClientConfigResponse.serializer(), body)
-                    }.getOrNull()
-                    val config = parsed?.config
-                    if (parsed != null && parsed.ok && config != null) {
-                        val explicitFields = extractExplicitConfigFields(body)
-                        // Normalize so quickReplies/trimming stay consistent with disk-loaded config.
-                        BridgeConfigSyncResult.Success(
-                            config = ConfigLoader.normalizeConfig(config),
-                            explicitQuickReplyBotIds = explicitFields.quickReplyBotIds,
-                            explicitAccentBotIds = explicitFields.accentBotIds,
-                            explicitNtfyBaseUrl = explicitFields.hasNtfyBaseUrl,
-                            explicitGroupBotIds = explicitFields.groupBotIds
-                        )
-                    } else {
-                        BridgeConfigSyncResult.Failure("Respons config tidak valid")
-                    }
+                    parseConfigSyncResponse(body)
                 }
             } catch (e: IllegalArgumentException) {
                 BridgeConfigSyncResult.Failure("URL bridge tidak valid")
@@ -153,6 +139,62 @@ class BridgeClient(
                 BridgeConfigSyncResult.Failure(e.message ?: "Koneksi gagal")
             }
         }
+    }
+
+    suspend fun claimPairing(bridgeBaseUrl: String, code: String): BridgeConfigSyncResult {
+        val base = deriveBridgeBaseUrl(bridgeBaseUrl)
+            ?: return BridgeConfigSyncResult.Failure("URL bridge tidak valid")
+        val normalizedCode = normalizePairingCode(code)
+            ?: return BridgeConfigSyncResult.Failure("Kode pairing harus 6 digit")
+        return withContext(Dispatchers.IO) {
+            try {
+                val payload = buildJsonObject {
+                    put("code", normalizedCode)
+                }.toString()
+                val request = Request.Builder()
+                    .url("$base/pair/claim")
+                    .header("User-Agent", USER_AGENT)
+                    .header("Content-Type", "application/json")
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                httpClient.newCall(request).execute().use { response ->
+                    when (response.code) {
+                        404, 401 -> return@use BridgeConfigSyncResult.Failure(
+                            "Kode pairing tidak valid atau kedaluwarsa"
+                        )
+                        429 -> return@use BridgeConfigSyncResult.Failure(
+                            "Terlalu banyak percobaan; buat kode baru"
+                        )
+                    }
+                    if (!response.isSuccessful) {
+                        return@use BridgeConfigSyncResult.Failure("HTTP ${response.code}")
+                    }
+                    parseConfigSyncResponse(response.body?.string().orEmpty())
+                }
+            } catch (e: IllegalArgumentException) {
+                BridgeConfigSyncResult.Failure("URL bridge tidak valid")
+            } catch (e: IOException) {
+                BridgeConfigSyncResult.Failure(e.message ?: "Koneksi gagal")
+            }
+        }
+    }
+
+    private fun parseConfigSyncResponse(rawBody: String): BridgeConfigSyncResult {
+        val parsed = runCatching {
+            json.decodeFromString(BridgeClientConfigResponse.serializer(), rawBody)
+        }.getOrNull()
+        val config = parsed?.config
+        if (parsed == null || !parsed.ok || config == null) {
+            return BridgeConfigSyncResult.Failure("Respons config tidak valid")
+        }
+        val explicitFields = extractExplicitConfigFields(rawBody)
+        return BridgeConfigSyncResult.Success(
+            config = ConfigLoader.normalizeConfig(config),
+            explicitQuickReplyBotIds = explicitFields.quickReplyBotIds,
+            explicitAccentBotIds = explicitFields.accentBotIds,
+            explicitNtfyBaseUrl = explicitFields.hasNtfyBaseUrl,
+            explicitGroupBotIds = explicitFields.groupBotIds
+        )
     }
 
     private fun newRequestBuilder(url: String, bot: BotConfig): Request.Builder {
@@ -257,5 +299,42 @@ class BridgeClient(
         }
 
         private const val WEBHOOK_SUFFIX = "/webhook"
+        private val PAIRING_SEPARATOR_REGEX = Regex("[\\s-]+")
+        private val PAIRING_CODE_REGEX = Regex("[0-9]{6}")
+        private val PAIRING_WHITESPACE_REGEX = Regex("\\s+")
+
+        private fun normalizePairingCode(rawCode: String): String? {
+            val normalized = rawCode.trim().replace(PAIRING_SEPARATOR_REGEX, "")
+            return normalized.takeIf { PAIRING_CODE_REGEX.matches(it) }
+        }
+
+        /** Parses `<url>#<code>`, `<url> <code>`, or a code with a known fallback URL. */
+        fun parsePairingInput(
+            rawInput: String,
+            fallbackBridgeUrl: String? = null
+        ): ParsedPairingInput? {
+            val raw = rawInput.trim()
+            if (raw.isEmpty()) return null
+
+            val hashIndex = raw.indexOf('#')
+            if (hashIndex >= 0) {
+                if (hashIndex != raw.lastIndexOf('#')) return null
+                val base = deriveBridgeBaseUrl(raw.substring(0, hashIndex)) ?: return null
+                val code = normalizePairingCode(raw.substring(hashIndex + 1)) ?: return null
+                return ParsedPairingInput(base, code)
+            }
+
+            val compactCode = normalizePairingCode(raw)
+            if (compactCode != null) {
+                val fallback = fallbackBridgeUrl?.let(::deriveBridgeBaseUrl) ?: return null
+                return ParsedPairingInput(fallback, compactCode)
+            }
+
+            val parts = raw.split(PAIRING_WHITESPACE_REGEX)
+            if (parts.size != 2) return null
+            val base = deriveBridgeBaseUrl(parts[0]) ?: return null
+            val code = normalizePairingCode(parts[1]) ?: return null
+            return ParsedPairingInput(base, code)
+        }
     }
 }

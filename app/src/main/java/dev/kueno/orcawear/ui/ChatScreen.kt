@@ -72,6 +72,7 @@ import androidx.wear.compose.material.SwipeToDismissBox
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import androidx.wear.compose.material.TimeTextDefaults
+import dev.kueno.orcawear.ChatRepository
 import dev.kueno.orcawear.model.ActionStyle
 import dev.kueno.orcawear.model.BotConfig
 import dev.kueno.orcawear.model.ChatAction
@@ -88,7 +89,8 @@ internal enum class SwipeLayer {
     KEYBOARD,
     GROUP_TARGET_PICKER,
     STATUS_AUTOMATIONS,
-    BOT_SWITCHER
+    BOT_SWITCHER,
+    PAIR_WATCH
 }
 
 /**
@@ -103,6 +105,7 @@ internal fun resolveSwipeLayer(
     pendingVoiceConfirmText != null -> SwipeLayer.VOICE_CONFIRM
     activeSheet == ActiveSheet.KEYBOARD_INPUT -> SwipeLayer.KEYBOARD
     activeSheet == ActiveSheet.GROUP_TARGET_PICKER -> SwipeLayer.GROUP_TARGET_PICKER
+    activeSheet == ActiveSheet.PAIR_WATCH -> SwipeLayer.PAIR_WATCH
     activeSheet == ActiveSheet.STATUS_AUTOMATIONS -> SwipeLayer.STATUS_AUTOMATIONS
     activeSheet == ActiveSheet.BOT_SWITCHER -> SwipeLayer.BOT_SWITCHER
     else -> SwipeLayer.CHAT
@@ -210,6 +213,9 @@ fun OrcaWearApp(
     onRefreshBridgeStatus: () -> Unit,
     onTriggerAutomation: (String) -> Unit,
     onSyncConfig: () -> Unit,
+    onOpenPairWatch: () -> Unit,
+    onLaunchPairingInput: () -> Unit,
+    onPairInput: (String) -> Unit,
     onDismissSheet: () -> Unit,
     onSelectBot: (String) -> Unit,
     onQuickReply: (String) -> Unit,
@@ -259,6 +265,7 @@ fun OrcaWearApp(
                 SwipeLayer.KEYBOARD -> onDismissSheet()
                 SwipeLayer.GROUP_TARGET_PICKER -> onDismissSheet()
                 SwipeLayer.STATUS_AUTOMATIONS -> onOpenBotSwitcher()
+                SwipeLayer.PAIR_WATCH -> onOpenBotSwitcher()
                 SwipeLayer.BOT_SWITCHER -> onExitApp()
             }
         }
@@ -458,7 +465,45 @@ fun OrcaWearApp(
                                     onClearActiveChat = onClearActiveChat,
                                     onDismiss = onDismissSheet,
                                     onOpenStatusAutomations = onOpenStatusAutomations,
-                                    onSyncConfig = onSyncConfig
+                                    onSyncConfig = onSyncConfig,
+                                    onOpenPairWatch = onOpenPairWatch
+                                )
+                            }
+                        }
+                    }
+
+                    SwipeLayer.PAIR_WATCH -> {
+                        if (isBackground) {
+                            BotSwitcherSheet(
+                                bots = state.config.bots,
+                                activeBot = state.activeBot,
+                                messageCounts = state.messageCounts,
+                                unreadCountsByBot = state.unreadCountsByBot,
+                                voiceAutoSend = state.voiceAutoSend,
+                                backgroundNotifyMode = state.backgroundNotifyMode,
+                                voiceLanguage = state.voiceLanguage,
+                                avatarVersion = state.avatarVersion,
+                                configSync = state.configSync,
+                                onSelectBot = {},
+                                onToggleVoiceAutoSend = {},
+                                onCycleBackgroundNotifyMode = {},
+                                onCycleVoiceLanguage = {},
+                                onClearActiveChat = {},
+                                onDismiss = {},
+                                isBackgroundPreview = true
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(foregroundEntranceModifier)
+                            ) {
+                                PairWatchSheet(
+                                    state = state.pairWatch,
+                                    fallbackBridgeUrl = ChatRepository.pairingFallbackBridgeUrl(state.config),
+                                    onLaunchRemoteInput = onLaunchPairingInput,
+                                    onPairInput = onPairInput,
+                                    onDismiss = onOpenBotSwitcher
                                 )
                             }
                         }
