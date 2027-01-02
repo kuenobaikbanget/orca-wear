@@ -13,6 +13,7 @@ import dev.kueno.orcawear.model.BridgeStatusUiState
 import dev.kueno.orcawear.model.ChatAction
 import dev.kueno.orcawear.model.ChatMessage
 import dev.kueno.orcawear.model.ConfigSyncUiState
+import dev.kueno.orcawear.model.PairWatchUiState
 import dev.kueno.orcawear.model.VoiceLanguage
 import dev.kueno.orcawear.data.ConfigLoader
 import dev.kueno.orcawear.network.NtfyConnectionState
@@ -34,7 +35,8 @@ enum class ActiveSheet {
     BOT_SWITCHER,
     KEYBOARD_INPUT,
     GROUP_TARGET_PICKER,
-    STATUS_AUTOMATIONS
+    STATUS_AUTOMATIONS,
+    PAIR_WATCH
 }
 
 @Immutable
@@ -58,7 +60,8 @@ data class ChatUiState(
     val ntfyState: NtfyConnectionState = NtfyConnectionState.DISABLED,
     val avatarVersion: Int = 0,
     val bridgeStatus: BridgeStatusUiState = BridgeStatusUiState(),
-    val configSync: ConfigSyncUiState = ConfigSyncUiState()
+    val configSync: ConfigSyncUiState = ConfigSyncUiState(),
+    val pairWatch: PairWatchUiState = PairWatchUiState()
 ) {
     val activeBot: BotConfig
         get() = config.bots.firstOrNull { it.id == activeBotId }
@@ -122,7 +125,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             ntfyState = repo.ntfyState,
             avatarVersion = local.avatarVersion,
             bridgeStatus = repo.bridgeStatus,
-            configSync = repo.configSync
+            configSync = repo.configSync,
+            pairWatch = repo.pairWatch
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, ChatUiState())
 
@@ -313,5 +317,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** Clears the transient config-sync banner (e.g. when the sheet closes). */
     fun clearConfigSyncFeedback() {
         repository.clearConfigSyncFeedback()
+    }
+
+    /** Claims a one-time pairing code and applies the returned watch config. */
+    fun pairWithBridge(rawInput: String) {
+        repository.pairWithBridge(rawInput)
+    }
+
+    /** Clears transient pairing feedback without interrupting an active claim. */
+    fun clearPairFeedback() {
+        repository.clearPairFeedback()
     }
 }

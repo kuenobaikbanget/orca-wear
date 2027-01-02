@@ -75,6 +75,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pairingRemoteInputLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        viewModel.onExternalInputFinished()
+        if (result.resultCode == RESULT_OK) {
+            val bundle = RemoteInput.getResultsFromIntent(result.data)
+            val typedText = bundle?.getCharSequence(PAIR_REMOTE_INPUT_KEY)?.toString().orEmpty()
+            viewModel.pairWithBridge(typedText)
+        }
+    }
+
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -109,7 +120,10 @@ class MainActivity : ComponentActivity() {
                     state = uiState,
                     onLaunchVoice = ::launchVoiceRecognizer,
                     onLaunchSystemKeyboard = ::launchSystemKeyboard,
-                    onOpenBotSwitcher = { viewModel.openSheet(ActiveSheet.BOT_SWITCHER) },
+                    onOpenBotSwitcher = {
+                        viewModel.clearPairFeedback()
+                        viewModel.openSheet(ActiveSheet.BOT_SWITCHER)
+                    },
                     onOpenKeyboardSheet = { viewModel.openSheet(ActiveSheet.KEYBOARD_INPUT) },
                     onOpenGroupTargetPicker = { viewModel.openSheet(ActiveSheet.GROUP_TARGET_PICKER) },
                     onSelectGroupTarget = { token -> viewModel.selectGroupTarget(token, closeSheet = true) },
@@ -119,11 +133,15 @@ class MainActivity : ComponentActivity() {
                     onRefreshBridgeStatus = viewModel::refreshBridgeStatus,
                     onTriggerAutomation = viewModel::triggerAutomation,
                     onSyncConfig = viewModel::syncConfigFromBridge,
+                    onOpenPairWatch = { viewModel.openSheet(ActiveSheet.PAIR_WATCH) },
+                    onLaunchPairingInput = ::launchPairingRemoteInput,
+                    onPairInput = viewModel::pairWithBridge,
                     // Leaving any sheet also clears the transient OTA config-sync
                     // feedback so a stale SUCCESS/ERROR banner never lingers.
                     onDismissSheet = {
                         viewModel.dismissSheet()
                         viewModel.clearConfigSyncFeedback()
+                        viewModel.clearPairFeedback()
                     },
                     onSelectBot = { botId -> viewModel.selectBot(botId) },
                     onQuickReply = { text -> viewModel.sendMessage(text = text, via = "keyboard") },
@@ -286,10 +304,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun launchPairingRemoteInput() {
+        viewModel.onExternalInputLaunched()
+        val remoteInputs = listOf(
+            RemoteInput.Builder(PAIR_REMOTE_INPUT_KEY)
+                .setLabel("Tempel link#kode atau 6 digit")
+                .build()
+        )
+        val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
+        RemoteInputIntentHelper.putRemoteInputsExtra(intent, remoteInputs)
+        try {
+            pairingRemoteInputLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            viewModel.onExternalInputFinished()
+            Toast.makeText(
+                this,
+                "Input pairing tidak tersedia",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     companion object {
         const val EXTRA_BOT_ID = "extra_bot_id"
         const val EXTRA_START_VOICE = "extra_start_voice"
         private const val REMOTE_INPUT_KEY = "orca_wear_keyboard_input"
+        private const val PAIR_REMOTE_INPUT_KEY = "orca_wear_pairing_input"
         private const val KEY_VOICE_TARGET_BOT_ID = "voice_target_bot_id"
         private const val KEY_KEYBOARD_TARGET_BOT_ID = "keyboard_target_bot_id"
         private const val KEY_VOICE_MENTION_PREFIX = "voice_mention_prefix"

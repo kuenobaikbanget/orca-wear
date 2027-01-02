@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -38,11 +39,31 @@ DEFAULT_MAX_CONCURRENT_WORKERS = 4
 # Config helpers
 # ---------------------------------------------------------------------------
 
+def client_config_sidecar_path(config_path):
+    return os.path.join(
+        os.path.dirname(os.path.abspath(config_path)),
+        "client_config.override.json",
+    )
+
+
 def load_config(path):
     with open(path, "r", encoding="utf-8") as handle:
         config = json.load(handle)
     if not isinstance(config, dict):
         raise ValueError("bridge config root must be a JSON object")
+    sidecar_path = client_config_sidecar_path(path)
+    try:
+        with open(sidecar_path, "r", encoding="utf-8") as handle:
+            override = json.load(handle)
+        if not isinstance(override, dict):
+            raise ValueError("client config override root must be a JSON object")
+        config["client_config"] = override
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        sys.stderr.write(
+            "bridge: warning: could not load %s: %s\n" % (sidecar_path, exc)
+        )
     return config
 
 
@@ -103,6 +124,13 @@ def token_matches(provided, expected):
     return hmac.compare_digest(
         provided.encode("utf-8"), expected.encode("utf-8")
     )
+
+
+def authorize_global_endpoint(config, auth_header):
+    """Strict host-admin auth: only the global webhook token is accepted."""
+    provided = extract_bearer_token(auth_header)
+    expected = str(config.get("webhook_token") or "")
+    return token_matches(provided, expected)
 
 
 def _as_bool(value, default=False):
@@ -175,6 +203,98 @@ def authorize_host_endpoint(config, auth_header, bot_id=None):
                     matched = True
             return matched
     return is_authorized_any_token(config, auth_header)
+
+
+# ---------------------------------------------------------------------------
+# One-time watch pairing (memory only)
+# ---------------------------------------------------------------------------
+
+PAIRING_DEFAULT_TTL_SEC = 180
+PAIRING_MIN_TTL_SEC = 60
+PAIRING_MAX_TTL_SEC = 600
+PAIRING_MAX_SESSIONS = 3
+PAIRING_MAX_FAILED_ATTEMPTS = 5
+PAIRING_LOCKOUT_SEC = 60
+PAIRING_LOCKOUT_ERROR = "too many failed pairing attempts; generate a new code"
+
+
+class PairingStore:
+    """Thread-safe, single-use pairing sessions; never persisted to disk."""
+
+    def __init__(self, clock=None):
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._sessions = {}
+        self._failed_attempts = 0
+        self._lockout_until = 0.0
+
+    def _purge_expired_locked(self, now):
+        expired = [
+            code
+            for code, session in self._sessions.items()
+            if session["expires_at"] <= now
+        ]
+        for code in expired:
+            del self._sessions[code]
+
+    def create(self, config, ttl_seconds=PAIRING_DEFAULT_TTL_SEC):
+        try:
+            ttl = int(ttl_seconds)
+        except (TypeError, ValueError, OverflowError):
+            ttl = PAIRING_DEFAULT_TTL_SEC
+        ttl = max(PAIRING_MIN_TTL_SEC, min(PAIRING_MAX_TTL_SEC, ttl))
+        with self._lock:
+            now = self._clock()
+            self._purge_expired_locked(now)
+            while len(self._sessions) >= PAIRING_MAX_SESSIONS:
+                oldest = min(
+                    self._sessions,
+                    key=lambda code: self._sessions[code]["created_at"],
+                )
+                del self._sessions[oldest]
+            while True:
+                code = "%06d" % secrets.randbelow(1_000_000)
+                if code not in self._sessions:
+                    break
+            expires_at = now + ttl
+            self._sessions[code] = {
+                "config": config,
+                "created_at": now,
+                "expires_at": expires_at,
+            }
+            return {
+                "code": code,
+                "expiresAtMs": int(expires_at * 1000),
+                "ttlSeconds": ttl,
+            }
+
+    def claim(self, code):
+        """Return (status, config), where status is ok, invalid, or lockout."""
+        with self._lock:
+            now = self._clock()
+            if now < self._lockout_until:
+                return "lockout", None
+            if self._lockout_until:
+                self._lockout_until = 0.0
+                self._failed_attempts = 0
+            self._purge_expired_locked(now)
+
+            matched_code = None
+            for candidate in self._sessions:
+                if hmac.compare_digest(code, candidate):
+                    matched_code = candidate
+            if matched_code is not None:
+                session = self._sessions.pop(matched_code)
+                self._failed_attempts = 0
+                return "ok", session["config"]
+
+            self._failed_attempts += 1
+            if self._failed_attempts >= PAIRING_MAX_FAILED_ATTEMPTS:
+                self._sessions.clear()
+                self._failed_attempts = 0
+                self._lockout_until = now + PAIRING_LOCKOUT_SEC
+                return "lockout", None
+            return "invalid", None
 
 
 # ---------------------------------------------------------------------------
@@ -1990,8 +2110,270 @@ def collect_orca_status(config):
 
 
 # ---------------------------------------------------------------------------
-# OTA watch config sync: GET /client-config
+# OTA watch config sync and zero-ADB pairing
 # ---------------------------------------------------------------------------
+
+_CLIENT_BOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_client_config_lock_init = threading.Lock()
+_pairing_store_init = threading.Lock()
+
+
+def get_client_config_lock(server):
+    lock = getattr(server, "client_config_lock", None)
+    if lock is None:
+        with _client_config_lock_init:
+            lock = getattr(server, "client_config_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                server.client_config_lock = lock
+    return lock
+
+
+def get_pairing_store(server):
+    store = getattr(server, "pairing_store", None)
+    if store is None:
+        with _pairing_store_init:
+            store = getattr(server, "pairing_store", None)
+            if store is None:
+                store = PairingStore()
+                server.pairing_store = store
+    return store
+
+
+def _client_text(source, keys, field):
+    for key in keys:
+        if key not in source:
+            continue
+        value = source.get(key)
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("invalid field: %s" % field)
+        return value.strip()
+    return ""
+
+
+def _existing_client_text(source, keys):
+    if not isinstance(source, dict):
+        return ""
+    for key in keys:
+        value = source.get(key)
+        if value is not None and value != "":
+            return str(value)
+    return ""
+
+
+def _validate_client_url(value, field):
+    if not value:
+        return ""
+    if any(char.isspace() for char in value):
+        raise ValueError("invalid field: %s" % field)
+    try:
+        parsed = urllib.parse.urlparse(value)
+        hostname = parsed.hostname
+        parsed.port  # Validate the port as well as the scheme and hostname.
+    except ValueError:
+        raise ValueError("invalid field: %s" % field)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not hostname:
+        raise ValueError("invalid field: %s" % field)
+    return value
+
+
+def _normalize_client_quick_replies(raw, field):
+    if not isinstance(raw, list):
+        raise ValueError("invalid field: %s" % field)
+    result = []
+    seen = set()
+    for entry in raw:
+        if not isinstance(entry, str):
+            raise ValueError("invalid field: %s" % field)
+        value = entry.strip()[:32]
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
+        if len(result) >= 6:
+            break
+    return result
+
+
+def _existing_client_bots(config):
+    client_cfg = config.get("client_config")
+    if not isinstance(client_cfg, dict) or not isinstance(client_cfg.get("bots"), list):
+        return {}
+    result = {}
+    for bot in client_cfg["bots"]:
+        if not isinstance(bot, dict):
+            continue
+        bot_id = _existing_client_text(bot, ("id",)).strip().lower()
+        if bot_id:
+            result[bot_id] = bot
+    return result
+
+
+def normalize_client_config_payload(payload, config):
+    """Validate and normalize an AppConfig without copying server-only fields."""
+    if not isinstance(payload, dict):
+        raise ValueError("config must be a JSON object")
+    raw_bots = payload.get("bots")
+    if not isinstance(raw_bots, list):
+        raise ValueError("invalid field: bots")
+    if len(raw_bots) > 50:
+        raise ValueError("too many bots (maximum 50)")
+
+    client_cfg = config.get("client_config")
+    if not isinstance(client_cfg, dict):
+        client_cfg = {}
+    existing_bots = _existing_client_bots(config)
+    ntfy_base_url = _validate_client_url(
+        _client_text(payload, ("ntfyBaseUrl", "ntfy_base_url"), "ntfyBaseUrl"),
+        "ntfyBaseUrl",
+    )
+    ntfy_topic = _client_text(payload, ("ntfyTopic", "ntfy_topic"), "ntfyTopic")
+    ntfy_token = _client_text(payload, ("ntfyToken", "ntfy_token"), "ntfyToken")
+    if not ntfy_token:
+        ntfy_token = _existing_client_text(client_cfg, ("ntfyToken", "ntfy_token"))
+
+    bots_out = []
+    seen_bot_ids = set()
+    for index, source in enumerate(raw_bots):
+        if not isinstance(source, dict):
+            raise ValueError("invalid bot at index %d" % index)
+        field_prefix = "bots[%d]" % index
+        bot_id = _client_text(source, ("id",), field_prefix + ".id")
+        if not _CLIENT_BOT_ID_RE.fullmatch(bot_id):
+            raise ValueError("invalid field: %s.id" % field_prefix)
+        id_key = bot_id.lower()
+        if id_key in seen_bot_ids:
+            raise ValueError("duplicate bot id: %s" % bot_id)
+        seen_bot_ids.add(id_key)
+        name = _client_text(source, ("name",), field_prefix + ".name")
+        if not name:
+            raise ValueError("invalid field: %s.name" % field_prefix)
+        host = _client_text(source, ("host",), field_prefix + ".host")
+        accent = _client_text(
+            source, ("accentHex", "accent_hex", "accentColor", "accent_color"),
+            field_prefix + ".accentHex",
+        )
+        webhook_url = _validate_client_url(
+            _client_text(
+                source, ("webhookUrl", "webhook_url"), field_prefix + ".webhookUrl"
+            ),
+            field_prefix + ".webhookUrl",
+        )
+        webhook_token = _client_text(
+            source, ("webhookToken", "webhook_token"), field_prefix + ".webhookToken"
+        )
+        if not webhook_token:
+            existing = existing_bots.get(id_key) or {}
+            webhook_token = _existing_client_text(
+                existing, ("webhookToken", "webhook_token")
+            )
+        quick_raw = source.get("quickReplies")
+        if quick_raw is None and "quick_replies" in source:
+            quick_raw = source.get("quick_replies")
+        if quick_raw is None and "quickReplies" not in source and "quick_replies" not in source:
+            quick_raw = []
+        quick_replies = _normalize_client_quick_replies(
+            quick_raw, field_prefix + ".quickReplies"
+        )
+
+        bot = {
+            "id": bot_id,
+            "name": name,
+            "host": host,
+            "accentHex": accent,
+            "webhookUrl": webhook_url,
+            "webhookToken": webhook_token,
+            "quickReplies": quick_replies,
+        }
+        raw_is_group = source.get("isGroup")
+        if raw_is_group is None and "is_group" in source:
+            raw_is_group = source.get("is_group")
+        is_group = _as_bool(raw_is_group, False)
+        raw_members = source.get("members", [])
+        if not isinstance(raw_members, list):
+            raise ValueError("invalid field: %s.members" % field_prefix)
+        members = []
+        member_ids = {}
+        for member_index, member_source in enumerate(raw_members):
+            if not isinstance(member_source, dict):
+                raise ValueError("invalid group member at index %d" % member_index)
+            member_field = "%s.members[%d]" % (field_prefix, member_index)
+            member_id = _client_text(member_source, ("id",), member_field + ".id")
+            if not _CLIENT_BOT_ID_RE.fullmatch(member_id):
+                raise ValueError("invalid field: %s.id" % member_field)
+            member_key = member_id.lower()
+            if member_key in member_ids:
+                raise ValueError("duplicate group member id: %s" % member_id)
+            member_name = _client_text(
+                member_source, ("name", "display_name"), member_field + ".name"
+            ) or member_id
+            member_accent = _client_text(
+                member_source,
+                ("accentColor", "accentHex", "accent_color", "accent_hex"),
+                member_field + ".accentColor",
+            )
+            member = {"id": member_id, "name": member_name}
+            if member_accent:
+                member["accentColor"] = member_accent
+            members.append(member)
+            member_ids[member_key] = member_id
+        default_member = _client_text(
+            source, ("defaultMember", "default_member"), field_prefix + ".defaultMember"
+        )
+        if default_member:
+            canonical_default = member_ids.get(default_member.lower())
+            if canonical_default is None:
+                raise ValueError("invalid field: %s.defaultMember" % field_prefix)
+            default_member = canonical_default
+        if is_group or "isGroup" in source or "is_group" in source:
+            bot["isGroup"] = is_group
+        if is_group or "members" in source:
+            bot["members"] = members
+        if default_member:
+            bot["defaultMember"] = default_member
+        bots_out.append(bot)
+
+    return {
+        "ntfyBaseUrl": ntfy_base_url,
+        "ntfyTopic": ntfy_topic,
+        "ntfyToken": ntfy_token,
+        "bots": bots_out,
+    }
+
+
+def persist_client_config(config_path, client_config):
+    """Atomically persist the sidecar; return (persisted, warning)."""
+    if not config_path:
+        return False, "no config path configured; update kept in memory only"
+    path = client_config_sidecar_path(config_path)
+    tmp_path = path + ".tmp"
+    fd = None
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.chmod(tmp_path, 0o600)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None  # the file object owns the descriptor from here on
+        with handle:
+            json.dump(client_config, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        return True, None
+    except (OSError, TypeError, ValueError) as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False, "could not persist client config: %s" % exc
+
 
 def _normalize_client_bot(source, config, default_id=None, include_token=False):
     """Map a bot definition onto the watch's BotConfig JSON shape.
@@ -2057,6 +2439,9 @@ def _normalize_client_bot(source, config, default_id=None, include_token=False):
             ).strip()
             if raw_default:
                 bot["defaultMember"] = raw_default
+    elif "isGroup" in source or "is_group" in source:
+        # Preserve an explicit false so a watch can clear an earlier group config.
+        bot["isGroup"] = False
     return bot
 
 
@@ -2071,7 +2456,7 @@ def build_client_config(config):
     client_cfg = config.get("client_config")
     if not isinstance(client_cfg, dict):
         client_cfg = {}
-    ntfy_token = client_cfg.get("ntfy_token")
+    ntfy_token = _first_key(client_cfg, ("ntfy_token", "ntfyToken"), "")
     if not ntfy_token:
         ntfy_token = config.get("client_ntfy_token")
     bots_out = []
@@ -2092,9 +2477,15 @@ def build_client_config(config):
                     )
     return {
         "ntfyBaseUrl": str(
-            client_cfg.get("ntfy_base_url") or config.get("ntfy_base_url") or ""
+            _first_key(client_cfg, ("ntfy_base_url", "ntfyBaseUrl"), "")
+            or config.get("ntfy_base_url")
+            or ""
         ),
-        "ntfyTopic": str(client_cfg.get("ntfy_topic") or config.get("ntfy_topic") or ""),
+        "ntfyTopic": str(
+            _first_key(client_cfg, ("ntfy_topic", "ntfyTopic"), "")
+            or config.get("ntfy_topic")
+            or ""
+        ),
         "ntfyToken": str(ntfy_token or ""),
         "bots": bots_out,
     }
@@ -2479,7 +2870,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self):
+    def _read_json_body(self, allow_empty=False):
         """Read a bounded JSON object body.
 
         Returns (payload, None) on success, or (None, (status, error_obj)).
@@ -2487,7 +2878,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            length = 0
+            return None, (400, {"ok": False, "error": "invalid content length"})
+        if length == 0 and allow_empty:
+            return {}, None
         if length <= 0:
             return None, (400, {"ok": False, "error": "invalid content length"})
         if length > MAX_BODY_BYTES:
@@ -2525,9 +2918,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if not authorize_host_endpoint(config, auth, self._query_bot_id()):
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return
-            client_cfg = filter_client_config_for_auth(
-                config, build_client_config(config), auth
-            )
+            with get_client_config_lock(self.server):
+                client_cfg = build_client_config(config)
+            client_cfg = filter_client_config_for_auth(config, client_cfg, auth)
             self._send_json(200, {"ok": True, "config": client_cfg})
             return
         self._send_json(404, {"ok": False, "error": "not found"})
@@ -2540,8 +2933,121 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._handle_notify()
         elif path == "/automations/run":
             self._handle_automations_run()
+        elif path == "/pair/create":
+            self._handle_pair_create()
+        elif path == "/pair/claim":
+            self._handle_pair_claim()
         else:
             self._send_json(404, {"ok": False, "error": "not found"})
+
+    def do_PUT(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/client-config":
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+        self._handle_client_config_put()
+
+    def _handle_client_config_put(self):
+        config = self.server.bridge_config
+        if not authorize_global_endpoint(config, self.headers.get("Authorization")):
+            self._send_json(
+                401, {"ok": False, "error": "unauthorized"}, close_connection=True
+            )
+            return
+        payload, error = self._read_json_body()
+        if error is not None:
+            self._send_json(error[0], error[1], close_connection=(error[0] == 413))
+            return
+        source = payload.get("config") if "config" in payload else payload
+        if not isinstance(source, dict):
+            self._send_json(400, {"ok": False, "error": "config must be a JSON object"})
+            return
+        try:
+            with get_client_config_lock(self.server):
+                normalized = normalize_client_config_payload(source, config)
+                config["client_config"] = normalized
+                persisted, warning = persist_client_config(
+                    getattr(self.server, "config_path", None), normalized
+                )
+                response_config = build_client_config(config)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        response = {
+            "ok": True,
+            "botCount": len(response_config["bots"]),
+            "persisted": persisted,
+            "config": response_config,
+        }
+        if warning:
+            response["warning"] = warning
+        self._send_json(200, response)
+
+    def _handle_pair_create(self):
+        config = self.server.bridge_config
+        if not authorize_global_endpoint(config, self.headers.get("Authorization")):
+            self._send_json(
+                401, {"ok": False, "error": "unauthorized"}, close_connection=True
+            )
+            return
+        payload, error = self._read_json_body(allow_empty=True)
+        if error is not None:
+            self._send_json(error[0], error[1], close_connection=(error[0] == 413))
+            return
+        raw_ttl = payload.get("ttlSeconds")
+        if raw_ttl is None:
+            raw_ttl = payload.get("ttl_seconds", PAIRING_DEFAULT_TTL_SEC)
+        if isinstance(raw_ttl, bool):
+            self._send_json(400, {"ok": False, "error": "invalid field: ttlSeconds"})
+            return
+        try:
+            ttl = int(raw_ttl)
+            if isinstance(raw_ttl, float) and not raw_ttl.is_integer():
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            self._send_json(400, {"ok": False, "error": "invalid field: ttlSeconds"})
+            return
+        try:
+            with get_client_config_lock(self.server):
+                if "config" in payload:
+                    supplied = payload.get("config")
+                    if not isinstance(supplied, dict):
+                        raise ValueError("config must be a JSON object")
+                    normalized = normalize_client_config_payload(supplied, config)
+                    paired_config = build_client_config({"client_config": normalized})
+                else:
+                    paired_config = build_client_config(config)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        session = get_pairing_store(self.server).create(paired_config, ttl)
+        response = {"ok": True}
+        response.update(session)
+        self._send_json(200, response)
+
+    def _handle_pair_claim(self):
+        payload, error = self._read_json_body()
+        if error is not None:
+            self._send_json(error[0], error[1], close_connection=(error[0] == 413))
+            return
+        raw_code = payload.get("code")
+        if not isinstance(raw_code, str):
+            self._send_json(400, {"ok": False, "error": "invalid pairing code"})
+            return
+        code = re.sub(r"[\s-]+", "", raw_code)
+        if not re.fullmatch(r"[0-9]{6}", code):
+            self._send_json(400, {"ok": False, "error": "invalid pairing code"})
+            return
+        status, paired_config = get_pairing_store(self.server).claim(code)
+        if status == "lockout":
+            self._send_json(429, {"ok": False, "error": PAIRING_LOCKOUT_ERROR})
+            return
+        if status != "ok":
+            self._send_json(
+                404, {"ok": False, "error": "invalid or expired pairing code"}
+            )
+            return
+        self._send_json(200, {"ok": True, "config": paired_config})
 
     def _handle_webhook(self):
         payload, error = self._read_json_body()
@@ -2701,6 +3207,9 @@ def main(argv=None):
 
     server = ThreadingHTTPServer((host, port), BridgeHandler)
     server.bridge_config = config
+    server.config_path = os.path.abspath(args.config)
+    server.client_config_lock = threading.Lock()
+    server.pairing_store = PairingStore()
     server.worker_slots = threading.BoundedSemaphore(max_concurrent_workers(config))
     watcher = None
     if _watcher_enabled(config):

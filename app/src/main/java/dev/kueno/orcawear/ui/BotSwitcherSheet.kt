@@ -112,6 +112,7 @@ fun BotSwitcherSheet(
     configSync: ConfigSyncUiState = ConfigSyncUiState(),
     onOpenStatusAutomations: () -> Unit = {},
     onSyncConfig: () -> Unit = {},
+    onOpenPairWatch: () -> Unit = {},
     isBackgroundPreview: Boolean = false
 ) {
     val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
@@ -209,6 +210,17 @@ fun BotSwitcherSheet(
                     onClick = onSyncConfig,
                     motionEnabled = motionEnabled,
                     interactionEnabled = !isBackgroundPreview && configSync.syncState != SyncState.LOADING
+                )
+            }
+
+            item(key = "pair_watch") {
+                CycleSettingChip(
+                    label = "Hubungkan / Pair Jam",
+                    valueLabel = "Tanpa ADB · link atau 6 digit",
+                    iconRes = R.drawable.ic_check,
+                    onClick = onOpenPairWatch,
+                    motionEnabled = motionEnabled,
+                    interactionEnabled = !isBackgroundPreview
                 )
             }
 
